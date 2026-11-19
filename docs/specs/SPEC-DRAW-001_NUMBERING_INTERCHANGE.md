@@ -37,9 +37,9 @@ superseded_by:
 | ID | 要求 |
 |---|---|
 | DRAW-R006 | Beam Line 保存唯一 `i_point/j_point` 和 `local_1_direction`。 |
-| DRAW-R007 | 模型 Object I→J、局部 1 轴、Span 路径和梁表左中右继续共享结构方向；CAD 文字显示角度属于表现层，可与结构方向分离。 |
-| DRAW-R008 | CAD 文字为保持正向可读可翻转 180°；该显示翻转不得改变路径顶点顺序、I/J、编号、文字锚点或梁表左中右。仅文字反向不构成阻断。 |
-| DRAW-R009 | 几何方向缺失、零向量、路径方向异常或路径顺序无法解释时阻止正式出图。 |
+| DRAW-R007 | 模型 Object I→J、局部 1 轴、Span 路径、计算站点和配筋协调沿结构方向。交付梁表的 ET1/ET2 和计算结果 DXF 的左右端按父跨编号文字正向解释。 |
+| DRAW-R008 | 父跨文字从完整结构路径的累计长度中点取切线，归一化为可读角度。父跨编号、其 `.n` 编号和计算结果文字统一采用该角度。归一化若翻转 180°，梁表和计算结果的两端随显示交换；跨中、编号、路径顺序和结构 I/J 保持原义。 |
+| DRAW-R009 | 无法取得有效父跨平面切线时标注方向未知，并将该跨计算结果标为错误。历史梁表缺少方向信息时须明确标出未确认，并以原结构顺序供核查。 |
 
 实现必须保持文字表现层与结构方向分离；持久稳定编号、正式 CAD JSON、模型截断及 I/J 协调由
 [TASK-CAD-001](../delivery/tasks/TASK_REGISTER.md) 作为后续交付门禁管理。
@@ -52,7 +52,7 @@ superseded_by:
 - ETABS/API、Git/dirty、配置、拓扑/编号算法版本和单位。
 - Beam Line/Span ID、PB/SB、楼层、GUID、当前 Object 名、I/J 路径和三维坐标。
 - 支承来源、弧形/悬挑/多截面状态、异常和人工 override 来源。
-- 设计/配筋引用或稳定关联键，不在多个文件复制需求数字。
+- 设计/配筋引用或稳定关联键，不在多个文件复制需求数字。梁表 JSON 的 `schedule_display_revision=parent_label_v1` 与 `parent_label_directions` 按父跨记录角度及两端是否交换。历史 JSON 可使用同次运行的 `topology_spans.csv` 恢复显示方向。
 
 字段见 [Interchange Schemas](../reference/schemas/INTERCHANGE_SCHEMAS.md)。
 
@@ -67,4 +67,4 @@ superseded_by:
 3. 编号重复运行稳定。
 4. DXF 一跨一条 polyline，文字正向可读，顶点顺序保持并与结构 I→J 一致。
 5. JSON schema 和哈希完整。
-6. CAD 导入后与 Excel 左/中/右抽样对照。
+6. 抽查非对称配筋，分别验证 CAD 编号文字、计算结果数值、Excel 端部字段与结构路径的物理端点一致。

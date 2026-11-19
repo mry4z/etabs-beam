@@ -166,7 +166,7 @@ def _render_legacy_schedule_payload(payload: Mapping[str, Any], output_path: str
         return {
             key: row.get(key, "")
             for key in (
-                "beam_no", "beam_line", "span_no", "is_cantilever", "story", "beam_type", "section",
+                "beam_no", "parent_span_id", "beam_line", "span_no", "is_cantilever", "story", "beam_type", "section",
                 "width_mm", "depth_mm", "frame_type", "detailing_profile",
                 "source_objects", "engine_status", "warnings", "legs", "mode",
             )
@@ -185,7 +185,7 @@ def _render_legacy_schedule_payload(payload: Mapping[str, Any], output_path: str
         final = dict(base)
         for group in ("face", "et1", "t1", "et2", "eb1", "b1", "eb2"):
             review[f"{group}_text"] = row.get(group, "")
-            review[f"{group}_required_mm2"] = 0
+            review[f"{group}_required_mm2"] = row.get(f"{group}_required_mm2")
         review["s2_text"] = row.get("s2", row.get("stirrups", ""))
         review["s1_text"] = row.get("s1", row.get("stirrups", ""))
         for key in (

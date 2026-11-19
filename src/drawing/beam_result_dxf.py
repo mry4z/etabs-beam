@@ -31,6 +31,7 @@ from src.drawing.dxf_export import (
     _text_angle,
 )
 from src.excel_span_adapter import SpanObjectPart, SpanScheduleMapping, SpanScheduleRecord, section_runs
+from src.utils.beam_display_direction import parent_label_direction
 from src.utils.geometry import Point3D, distance
 
 _RESULT_LAYERS = (
@@ -164,6 +165,8 @@ def export_beam_result_and_section_dxfs(
                 record.span.line_number,
                 record.span.span_index,
             )
+            parent_path = (record.original_span or record.span).path_points
+            direction = parent_label_direction(base_span_id, parent_path)
             part_sections = {
                 part.section.strip()
                 or (part.geometry.section.strip() if part.geometry is not None else "")
@@ -248,13 +251,17 @@ def export_beam_result_and_section_dxfs(
                         region_controls_by_row_id[control_row_id],
                         segment_record.geometry.length,
                         depth_mm,
+                        swap_ends=direction.swaps_ends is True,
                     )
                 else:
                     result_labels, result_error = _result_labels(
                         segment_record, depth_mm, detailing_policy_id=policy_id,
                         parent_length_mm=record.geometry.length, segment_start_mm=segment.start,
                         parent_end_depths_mm=parent_end_depths,
+                        swap_ends=direction.swaps_ends is True,
                     )
+                if result_error is None and direction.swaps_ends is None:
+                    result_error = ("PARENT_LABEL_DIRECTION_UNKNOWN", "无法从父跨平面路径确定标注方向。")
                 if result_error:
                     issues.append(BeamDxfIssue("result", story, span_id, result_error[0], result_error[1]))
                     summaries.append(
@@ -274,6 +281,7 @@ def export_beam_result_and_section_dxfs(
                     points,
                     result_labels,
                     text_height,
+                    angle=direction.angle_deg or 0.0,
                     error=result_error is not None,
                 )
 
@@ -739,6 +747,7 @@ def _result_labels(
     parent_length_mm: float | None = None,
     segment_start_mm: float = 0.0,
     parent_end_depths_mm: tuple[float, float] | None = None,
+    swap_ends: bool = False,
 ) -> tuple[tuple[str, str, str, str], tuple[str, str] | None]:
     design = record.design
     if _is_excluded_no_design(design):
@@ -787,7 +796,9 @@ def _result_labels(
         ),
     )
     if detailing_policy_id == V3_DETAILING_POLICY_ID:
-        return _result_labels_from_region_controls(controls, record.geometry.length, depth_mm)
+        return _result_labels_from_region_controls(
+            controls, record.geometry.length, depth_mm, swap_ends=swap_ends
+        )
     groups = group_design_stations(design, record.geometry.length, depth_mm,
         parent_length_mm=parent_length_mm, segment_start_mm=segment_start_mm,
         parent_end_depths_mm=parent_end_depths_mm)
@@ -830,6 +841,8 @@ def _result_labels(
     if not all(isfinite(value) for value in values):
         return ("", "", "", ""), ("NON_FINITE_DESIGN_VALUE", "设计结果包含非有限面积值。")
 
+    if swap_ends:
+        top, bottom = top[::-1], bottom[::-1]
     labels = (
         f"G{_ceil_text(asv, 0.1)}-{_ceil_text(asv0, 0.1)}",
         "-".join(_ceil_text(value, 1.0) for value in top),
@@ -843,6 +856,8 @@ def _result_labels_from_region_controls(
     region_controls: Mapping[str, Mapping[str, Any] | None] | None,
     length_mm: float,
     depth_mm: float | None,
+    *,
+    swap_ends: bool = False,
 ) -> tuple[tuple[str, str, str, str], tuple[str, str] | None]:
     """Render labels only from an explicitly supplied frozen row control view."""
 
@@ -913,6 +928,9 @@ def _result_labels_from_region_controls(
     asv0 = transverse["middle"] * 10.0 if length > 4.0 * float(depth_mm) else 0.0
     ast = max(value for value in al_values if value is not None) / 100.0
     ast1 = max(value for value in at_values if value is not None) * 10.0
+    if swap_ends:
+        top_values.reverse()
+        bottom_values.reverse()
     labels = (
         f"G{_ceil_text(asv, 0.1)}-{_ceil_text(asv0, 0.1)}",
         "-".join(_ceil_text(value, 1.0) for value in top_values),
@@ -949,13 +967,16 @@ def _append_result_annotation(
     labels: tuple[str, str, str, str],
     text_height: float,
     *,
+    angle: float,
     error: bool,
 ) -> None:
     layer = "BEAM_RESULT_ERROR" if error else "BEAM_RESULT_LINE"
     text_layer = "dsptext_beam"
     color = 1 if error else 7
     entities.extend(_polyline(layer, color, points))
-    midpoint, angle, normal = _layout(points)
+    midpoint = _midpoint(points)
+    theta = radians(angle)
+    normal = (-sin(theta), cos(theta))
     for value, offset in zip(labels, (2.25, 1.0, -1.0, -2.25)):
         entities.extend(
             _centered_text(

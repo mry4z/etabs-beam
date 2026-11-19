@@ -18,7 +18,8 @@ from src.spreadsheet.render_rebar_workbook_xlsx import (
     _stirrup_at_formula,
     render_rebar_workbook_xlsx,
 )
-from src.rebar_workbook import _apply_v3_recommendation_row_audits
+from src.rebar_workbook import _apply_v3_recommendation_row_audits, schedule_display_row, with_topology_label_directions
+from src.spreadsheet.render_secondary_beam_xlsx import render_secondary_beam_xlsx
 
 
 def _row(
@@ -124,6 +125,36 @@ def test_render_produces_one_static_pb_sheet_with_grouped_headers(tmp_path: Path
     assert sheet.tables == {}
     assert sheet.freeze_panes == "A7"
     workbook.close()
+
+
+@pytest.mark.parametrize("role", ("PB", "SB"))
+def test_historical_workbook_projects_ends_using_paired_topology(tmp_path: Path, role: str) -> None:
+    row = dict(_row(beam_type=role), beam_no=f"L1-{role}1-1.2", engine_status="REVIEW_REQUIRED",
+               et1="6T20", et2="3T20", t1="2T20", et1_required_mm2=1700, et2_required_mm2=900,
+               eb1_required_mm2=2100, eb2_required_mm2=1000)
+    payload = _payload([row])
+    topology = tmp_path / "topology_spans.csv"
+    topology.write_text(f'梁编号,路径点坐标\nL1-{role}1-1,"6000,0,0;0,8000,0"\n', encoding="utf-8-sig")
+    display_payload = with_topology_label_directions(payload, topology)
+    assert display_payload["metadata"]["schedule_display_revision"] == "parent_label_v1"
+    if role == "SB":
+        from src.rebar_workbook import build_secondary_schedule_payload
+        output = render_secondary_beam_xlsx(build_secondary_schedule_payload(display_payload), tmp_path / "sb.xlsx")
+    else:
+        output = _render(tmp_path, display_payload, beam_type=role)
+    workbook = load_workbook(output)
+    sheet = workbook.active
+    assert (sheet["E7"].value, sheet["F7"].value, sheet["G7"].value) == ("3T20", "2T20", "6T20")
+    assert "ET1 required (mm²): 900" in sheet["B7"].comment.text
+    workbook.close()
+    displayed, confirmed = schedule_display_row(row, display_payload["metadata"])
+    assert confirmed and displayed["eb1_required_mm2"] == 1000
+    assert payload["final_rows"][0]["et1"] == "6T20"
+    assert "parent_label_directions" not in payload["metadata"]
+    unknown = load_workbook(_render(tmp_path, payload, beam_type=role))
+    assert "Direction unconfirmed for 1 row" in unknown.active["A3"].value
+    assert unknown.active["E7"].value == "6T20"
+    unknown.close()
 
 
 def test_floor_and_numeric_span_sorting_and_merge_scope(tmp_path: Path) -> None:

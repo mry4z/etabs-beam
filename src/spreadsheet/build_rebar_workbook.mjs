@@ -193,6 +193,7 @@ function rowValues(row) {
 }
 
 const entries = [];
+let unconfirmedDirections = 0;
 for (let index = 0; index < payload.final_rows.length; index += 1) {
   const final = payload.final_rows[index];
   if (String(final.beam_type ?? "").trim().toUpperCase() !== beamType) continue;
@@ -200,7 +201,21 @@ for (let index = 0; index < payload.final_rows.length; index += 1) {
   const review = payload.review_rows[index] ?? {};
   const source = Object.assign({}, raw, review, final);
   if (String(source.engine_status ?? "").trim().toUpperCase() === "EXCLUDED_NO_DESIGN") continue;
-  entries.push({ values: rowValues(source), source, reason: exceptionReason(raw, review, final) });
+  const parentId = String(source.parent_span_id || source.beam_no || "").replace(/-S?(\d+)(?:\.\d+)?$/, "-$1");
+  const swapsEnds = metadata.parent_label_directions?.[parentId]?.swaps_ends;
+  let reason = exceptionReason(raw, review, final);
+  if (typeof swapsEnds !== "boolean") {
+    unconfirmedDirections += 1;
+    if (metadata.parent_label_directions) {
+      reason = [reason, "DIRECTION UNCONFIRMED (structural I/J order)"].filter(Boolean).join("; ");
+    }
+  }
+  if (swapsEnds === true) {
+    [source.et1, source.et2] = [source.et2, source.et1];
+    [source.et1_required_mm2, source.et2_required_mm2] = [source.et2_required_mm2, source.et1_required_mm2];
+    [source.eb1, source.eb2] = [source.eb2, source.eb1];
+  }
+  entries.push({ values: rowValues(source), source, reason });
 }
 entries.sort((left, right) => {
   const story = compareNatural(left.source.story, right.source.story);
@@ -259,7 +274,10 @@ function writeHeaders(sheet, row) {
 
 function exceptionComment(entry) {
   const source = entry.source;
-  return `REVIEW REQUIRED: ${entry.reason}\nSource objects: ${source.source_objects ?? ""}\nBeam line/span: ${source.beam_line ?? ""}/${source.beam_no ?? ""}\nEngine status: ${source.engine_status ?? ""}\nConstructability: ${source.constructability_blocking_statuses ?? ""}\nReview note: ${source.review_note ?? ""}`;
+  const endDemands = source.et1_required_mm2 != null || source.et2_required_mm2 != null
+    ? `\nET1 required (mm²): ${source.et1_required_mm2 ?? ""}\nET2 required (mm²): ${source.et2_required_mm2 ?? ""}`
+    : "";
+  return `REVIEW REQUIRED: ${entry.reason}\nSource objects: ${source.source_objects ?? ""}\nBeam line/span: ${source.beam_line ?? ""}/${source.beam_no ?? ""}\nEngine status: ${source.engine_status ?? ""}\nConstructability: ${source.constructability_blocking_statuses ?? ""}\nReview note (structural I→J): ${source.review_note ?? ""}${endDemands}`;
 }
 
 const workbook = Workbook.create();
@@ -281,7 +299,7 @@ styleMergedLabel(sheet, 2, 1, columns.length,
   { fill: colors.lightBlue, font: { color: colors.navy, size: 9 }, wrapText: true, verticalAlignment: "center" });
 sheet.getRange("A2").format.rowHeight = 32;
 styleMergedLabel(sheet, 3, 1, columns.length,
-  "All displayed cells are static values. Red rows require current-phase review; deferred checks remain in the backend JSON audit.",
+  `ET1/ET2 follow the parent span label.${unconfirmedDirections ? ` Direction unconfirmed for ${unconfirmedDirections} row(s), shown in structural I/J order.` : ""} Red rows require review. See the JSON for the calculation audit.`,
   { fill: colors.gray, font: { color: "#595959", italic: true, size: 9 }, wrapText: true, verticalAlignment: "center" });
 sheet.getRange("A3").format.rowHeight = 28;
 

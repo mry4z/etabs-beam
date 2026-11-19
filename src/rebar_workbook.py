@@ -9,11 +9,13 @@ calculation or audit store.
 from __future__ import annotations
 
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
+import csv
 import json
 import logging
 import math
 import multiprocessing
 import os
+import re
 from dataclasses import asdict, replace
 from pathlib import Path
 import shutil
@@ -63,6 +65,7 @@ from src.excel_span_adapter import (
     build_span_schedule,
     section_runs,
 )
+from src.utils.beam_display_direction import PARENT_LABEL_REVISION, ParentLabelDirection, parent_label_direction
 
 PAYLOAD_SCHEMA_VERSION = "2.3"
 SUPPORTED_PAYLOAD_SCHEMA_VERSIONS = frozenset({"2.0", "2.1", "2.2", PAYLOAD_SCHEMA_VERSION})
@@ -966,6 +969,13 @@ def build_payload_from_schedule(
         "final_rows": final_rows,
     }
     payload["metadata"]["schema_version"] = PAYLOAD_SCHEMA_VERSION
+    payload["metadata"]["schedule_display_revision"] = PARENT_LABEL_REVISION
+    directions = {}
+    for record in schedule.records:
+        span = record.original_span or record.span
+        parent_id = canonical_span_id(span.story, span.beam_type, span.line_number, span.span_index)
+        directions[parent_id] = _label_direction_data(parent_label_direction(parent_id, span.path_points))
+    payload["metadata"]["parent_label_directions"] = directions
     if policy_id == DRAWING_V3_POLICY_ID:
         payload["metadata"]["region_control_projection_mode"] = region_control_projection_mode
     payload["metadata"].setdefault(
@@ -1940,6 +1950,70 @@ def build_secondary_schedule_payload(
         "schedule_rows": schedule_rows,
         "exception_rows": exception_rows,
     }
+
+
+def _label_direction_data(direction: ParentLabelDirection) -> dict[str, float | bool | None]:
+    return {"angle_deg": direction.angle_deg, "swaps_ends": direction.swaps_ends}
+
+
+def with_topology_label_directions(
+    payload: Mapping[str, Any], topology_spans_csv: str | Path
+) -> dict[str, Any]:
+    """Restore display information from the matching run's topology export."""
+    saved_sources = {
+        _schedule_parent_id(row): set(str(row["parent_source_objects"]).split(", "))
+        for row in payload.get("raw_rows", ()) if row.get("parent_source_objects")
+    }
+    directions = {}
+    with Path(topology_spans_csv).open(encoding="utf-8-sig", newline="") as source:
+        rows = csv.DictReader(source)
+        if not {"梁编号", "路径点坐标"}.issubset(rows.fieldnames or ()):
+            raise ValueError("Expected the paired topology_spans.csv with span IDs and path coordinates.")
+        for row in rows:
+            parent_id = _schedule_parent_id({"beam_no": row["梁编号"]})
+            if parent_id in directions:
+                raise ValueError(f"Duplicate parent span in topology: {parent_id}")
+            try:
+                points = tuple(tuple(map(float, value.split(","))) for value in row["路径点坐标"].split(";"))
+                if not all(len(point) == 3 for point in points):
+                    points = ()
+            except ValueError:
+                points = ()
+            csv_sources = row.get("源对象")
+            if csv_sources and parent_id in saved_sources and set(csv_sources.split("+")) != saved_sources[parent_id]:
+                points = ()
+            directions[parent_id] = _label_direction_data(parent_label_direction(parent_id, points))
+    metadata = dict(payload.get("metadata", {}))
+    metadata["schedule_display_revision"] = PARENT_LABEL_REVISION
+    metadata["parent_label_directions"] = directions
+    return {**payload, "metadata": metadata}
+
+
+def _schedule_parent_id(row: Mapping[str, Any]) -> str:
+    label = str(row.get("parent_span_id") or row.get("beam_no") or "")
+    return re.sub(r"-(?:S)?(\d+)(?:\.\d+)?$", r"-\1", label)
+
+
+def schedule_display_row(
+    row: Mapping[str, Any], metadata: Mapping[str, Any]
+) -> tuple[dict[str, Any], bool]:
+    """Copy a structural row into parent-label order for workbook rendering."""
+    direction = (metadata.get("parent_label_directions") or {}).get(_schedule_parent_id(row), {})
+    swaps_ends = direction.get("swaps_ends")
+    if swaps_ends is not True:
+        return dict(row), swaps_ends is False
+    displayed = {}
+    for key, value in row.items():
+        for left, right in (("et1", "et2"), ("eb1", "eb2"),
+                            ("s2_left", "s2_right"), ("left", "right")):
+            if key == left or key.startswith(left + "_"):
+                key = right + key[len(left):]
+                break
+            if key == right or key.startswith(right + "_"):
+                key = left + key[len(right):]
+                break
+        displayed[key] = value
+    return displayed, True
 
 
 def project_result_table_payload(

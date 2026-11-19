@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import csv
 from dataclasses import dataclass
-from math import atan2, cos, degrees, radians, sin
+from math import cos, radians, sin
 from pathlib import Path
 from typing import Callable, Iterable, Mapping, Sequence
 
@@ -17,6 +17,7 @@ from src.core.beam_line_span_analyzer import BeamSpan
 from src.core.geometry_extractor import ColumnOutline, RigidLinkGeometry
 from src.core.merge_comparison import MergeAngleDifference
 from src.core.numbering import canonical_span_id
+from src.utils.beam_display_direction import parent_label_direction
 from src.utils.geometry import Point3D, distance
 
 _LAYERS = (
@@ -61,16 +62,7 @@ def _midpoint(points: tuple[Point3D, ...]) -> Point3D:
 
 
 def _text_angle(points: tuple[Point3D, ...]) -> float:
-    if len(points) < 2:
-        return 0.0
-    start, end = _midpoint_segment(points)
-    angle = degrees(atan2(end[1] - start[1], end[0] - start[0]))
-    # Keep labels readable rather than upside down.
-    if angle > 90.0:
-        angle -= 180.0
-    elif angle <= -90.0:
-        angle += 180.0
-    return angle
+    return parent_label_direction("", points).angle_deg or 0.0
 
 
 def _point_at_distance(points: tuple[Point3D, ...], target: float) -> Point3D:
@@ -86,27 +78,6 @@ def _point_at_distance(points: tuple[Point3D, ...], target: float) -> Point3D:
             )  # type: ignore[return-value]
         remaining -= segment_length
     return points[-1]
-
-
-def _midpoint_segment(points: tuple[Point3D, ...]) -> tuple[Point3D, Point3D]:
-    """Return the segment containing the true path-length midpoint."""
-    if len(points) < 2:
-        point = points[0] if points else (0.0, 0.0, 0.0)
-        return point, point
-    total = sum(distance(left, right) for left, right in _pairwise(points))
-    if total <= 0.0:
-        return points[0], points[0]
-    remaining = total / 2.0
-    last_nonzero = (points[0], points[-1])
-    for left, right in _pairwise(points):
-        segment_length = distance(left, right)
-        if segment_length <= 0.0:
-            continue
-        last_nonzero = (left, right)
-        if remaining <= segment_length:
-            return left, right
-        remaining -= segment_length
-    return last_nonzero
 
 
 def _line(layer: str, color: int, start: Point3D, end: Point3D) -> list[str]:
@@ -504,10 +475,13 @@ def export_structural_spans_dxf(
             span.line_number,
             span.span_index,
         )
+        direction = parent_label_direction(label, span.path_points)
+        angle = direction.angle_deg or 0.0
+        direction_note = " [DIRECTION UNKNOWN]" if direction.swaps_ends is None else ""
         span_sources = tuple(span.source_objects)
         if not span_sources or not all(name in excluded_sources for name in span_sources):
             entities.extend(
-                _text(layer, color, _midpoint(span.path_points), label, text_height, _text_angle(span.path_points))
+                _text(layer, color, _midpoint(span.path_points), label + direction_note, text_height, angle)
             )
         for part_id, raw_points in object_part_labels.get(label, ()):
             points = tuple(raw_points)
@@ -515,7 +489,6 @@ def export_structural_spans_dxf(
                 continue
             has_object_part_labels = True
             midpoint = _midpoint(points)
-            angle = _text_angle(points)
             theta = radians(angle)
             offset = text_height * 0.65
             display_id = f"{part_id} (CANTILEVER)" if span.is_cantilever else part_id
@@ -524,7 +497,7 @@ def export_structural_spans_dxf(
                     layer,
                     color,
                     (midpoint[0] - sin(theta) * offset, midpoint[1] + cos(theta) * offset, midpoint[2]),
-                    display_id,
+                    display_id + direction_note,
                     text_height * 0.48,
                     angle,
                 )

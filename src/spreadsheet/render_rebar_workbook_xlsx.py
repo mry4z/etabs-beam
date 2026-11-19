@@ -25,6 +25,7 @@ from src.rebar_workbook import (
     BOTTOM_REINFORCEMENT_STRATEGY,
     RESULT_WORKBOOK_LAYOUT_VERSION,
     project_result_table_payload,
+    schedule_display_row,
 )
 
 PAYLOAD_KEYS = ("metadata", "raw_rows", "review_rows", "final_rows")
@@ -383,13 +384,19 @@ def _style_data_row(sheet, row: int, width: int, *, exception: bool) -> None:
 
 
 def _exception_comment(row: Mapping[str, Any], reason: str) -> str:
+    end_demands = ""
+    if row.get("et1_required_mm2") is not None or row.get("et2_required_mm2") is not None:
+        end_demands = (
+            f"\nET1 required (mm²): {row.get('et1_required_mm2', '')}"
+            f"\nET2 required (mm²): {row.get('et2_required_mm2', '')}"
+        )
     return (
         f"REVIEW REQUIRED: {reason}\n"
         f"Source objects: {row.get('source_objects', '')}\n"
         f"Beam line/span: {row.get('beam_line', '')}/{row.get('beam_no', '')}\n"
         f"Engine status: {row.get('engine_status', '')}\n"
         f"Constructability: {row.get('constructability_blocking_statuses', '')}\n"
-        f"Review note: {row.get('review_note', '')}"
+        f"Review note (structural I→J): {row.get('review_note', '')}{end_demands}"
     )
 
 
@@ -451,11 +458,18 @@ def render_rebar_workbook_xlsx(
     columns = PB_COLUMNS if role == "PB" else SB_COLUMNS
 
     entries: list[tuple[dict[str, Any], dict[str, Any], str]] = []
+    unconfirmed_directions = 0
     for raw, review, final in zip(raw_rows, review_rows, final_rows):
         merged = _merged_row(raw, review, final)
         if is_explicit_no_design(merged.get("engine_status"), merged.get("status_message")):
             continue
-        entries.append((_row_values(merged, role), merged, _exception_reason(raw, review, final)))
+        displayed, confirmed = schedule_display_row(merged, metadata)
+        reason = _exception_reason(raw, review, final)
+        if not confirmed:
+            unconfirmed_directions += 1
+            if "parent_label_directions" in metadata:
+                reason = "; ".join(filter(None, (reason, "DIRECTION UNCONFIRMED (structural I/J order)")))
+        entries.append((_row_values(displayed, role), displayed, reason))
     entries.sort(
         key=lambda item: (
             _natural_key(item[1].get("story", "")),
@@ -514,12 +528,15 @@ def render_rebar_workbook_xlsx(
         alignment=Alignment(vertical="center", wrap_text=True),
     )
     sheet.row_dimensions[2].height = 32
+    direction_note = "ET1/ET2 follow the parent span label."
+    if unconfirmed_directions:
+        direction_note += f" Direction unconfirmed for {unconfirmed_directions} row(s), shown in structural I/J order."
     _merge_label(
         sheet,
         3,
         1,
         last_column,
-        "All displayed cells are static values. Red rows require current-phase review; deferred checks remain in the backend JSON audit.",
+        f"{direction_note} Red rows require review. See the JSON for the calculation audit.",
         fill=COLORS["gray"],
         font=Font(color="595959", italic=True, size=9),
         alignment=Alignment(vertical="center", wrap_text=True),

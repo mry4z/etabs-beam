@@ -9,7 +9,9 @@ from src.design.provider import BeamDesignResult, DesignResultStatus, DesignStat
 from src.design.region_results import DRAWING_DETAILING_POLICY_ID
 import src.drawing.beam_result_dxf as beam_result_dxf_module
 from src.drawing.beam_result_dxf import _result_labels, export_beam_result_and_section_dxfs
+from src.drawing.dxf_export import export_structural_spans_dxf
 from src.excel_span_adapter import SpanObjectPart, SpanScheduleMapping, SpanScheduleRecord
+from src.utils.beam_display_direction import parent_label_direction
 from src.utils.geometry import distance
 
 
@@ -117,6 +119,50 @@ def test_result_and_section_dxfs_have_sample_labels_and_true_xy_geometry(tmp_pat
     assert z_values and set(z_values) == {"0.000"}
     assert "10000.000" in result
     assert not exported.issues
+
+
+@pytest.mark.parametrize(("end", "angle", "swap"), (
+    ((10000., 0., 0.), 0., False), ((0., 10000., 0.), 90., False),
+    ((0., -10000., 0.), 90., True), ((6000., -8000., 0.), -53.130, False),
+    ((-6000., 8000., 0.), -53.130, True), ((0., 0., 10000.), None, None),
+))
+def test_parent_label_direction(end, angle, swap) -> None:
+    direction = parent_label_direction("F1-PB1-1", ((0., 0., 0.), end))
+    assert direction.angle_deg == (pytest.approx(angle, abs=0.001) if angle is not None else None)
+    assert direction.swaps_ends is swap
+
+
+def test_direct_station_export_swaps_asymmetric_requirements(tmp_path: Path) -> None:
+    points = ((6000., 0., 3000.), (0., 8000., 3000.))
+    beam = replace(_beam(), start=points[0], end=points[1], path_points=points)
+    exported = export_beam_result_and_section_dxfs(
+        _schedule(beam, _sample_design()), [beam],
+        lambda _: {"width_mm": 400., "depth_mm": 800.}, tmp_path,
+    )
+    assert not exported.issues
+    rows = _text_entities(exported.result_paths[0].read_text(encoding="ascii"))
+    assert [item["1"] for item in rows] == ["G1.3-0.6", "0-12-21", "20-18-14", "VT3.5-0.1"]
+    assert {float(item["50"]) for item in rows} == {-53.130}
+
+
+def test_result_and_child_number_use_full_parent_direction_after_geometry_changes(tmp_path: Path) -> None:
+    parent = ((6000., 0., 3000.), (0., 8000., 3000.), (4000., 8000., 3000.))
+    clipped = parent[1:]
+    source = replace(_beam(), start=clipped[0], end=clipped[-1], path_points=clipped)
+    span = BeamSpan("F1", "PB", 1, 1, (source.name,), parent, True, False)
+    record = SpanScheduleRecord(span, source, _sample_design(), original_span=span)
+    schedule = SpanScheduleMapping((record,), {}, {})
+    numbering = export_structural_spans_dxf([span], tmp_path / "numbering.dxf",
+        object_part_labels={"F1-PB1-1": (("F1-PB1-1.1", clipped),)})
+    exported = export_beam_result_and_section_dxfs(
+        schedule, [source], lambda _: {"width_mm": 400., "depth_mm": 800.}, tmp_path,
+        region_controls_by_row_id={"F1-PB1-1": _frozen_controls((2100., 1200., 0.), (1400., 1800., 2000.))},
+    )
+    number_text = [row for row in _text_entities(numbering.read_text()) if row["1"].startswith("F1-PB1-1")]
+    result_text = _text_entities(exported.result_paths[0].read_text())
+    assert [item["1"] for item in number_text] == ["F1-PB1-1", "F1-PB1-1.1"]
+    assert {float(item["50"]) for item in number_text + result_text} == {-53.130}
+    assert [item["1"] for item in result_text][1:3] == ["0-12-21", "20-18-14"]
 
 
 def test_drawing_result_labels_share_upper_middle_top_demand_view() -> None:
@@ -455,7 +501,7 @@ def test_mixed_source_sections_are_split_into_independent_subsegments(tmp_path: 
         ),
     )
     schedule = SpanScheduleMapping(
-        (SpanScheduleRecord(span, first, design),),
+        (SpanScheduleRecord(span, replace(first, end=second.end, path_points=span.path_points), design),),
         {},
         {},
     )
@@ -481,7 +527,8 @@ def test_mixed_source_sections_are_split_into_independent_subsegments(tmp_path: 
     }
 
 
-def test_mixed_section_children_use_their_own_frozen_control_row_ids(tmp_path: Path) -> None:
+@pytest.mark.parametrize("reverse", (False, True))
+def test_mixed_section_children_use_their_own_frozen_control_row_ids(tmp_path: Path, reverse: bool) -> None:
     first = BeamGeometry(
         "B1", "B1", "F1", "P1", "P2", (0.0, 0.0, 3000.0), (5000.0, 0.0, 3000.0),
         "B400X800", 800.0, path_points=((0.0, 0.0, 3000.0), (5000.0, 0.0, 3000.0)),
@@ -490,18 +537,25 @@ def test_mixed_section_children_use_their_own_frozen_control_row_ids(tmp_path: P
         "B2", "B2", "F1", "P2", "P3", (5000.0, 0.0, 3000.0), (10000.0, 0.0, 3000.0),
         "B500X900", 900.0, path_points=((5000.0, 0.0, 3000.0), (10000.0, 0.0, 3000.0)),
     )
+    if reverse:
+        join = (0.0, 8000.0, 3000.0)
+        start = (6000.0, 0.0, 3000.0)
+        end = (4000.0, 8000.0, 3000.0)
+        first = replace(first, start=start, end=join, path_points=(start, join))
+        second = replace(second, start=join, end=end, path_points=(join, end))
     span = BeamSpan(
         "F1", "PB", 1, 1, ("B1", "B2"),
-        ((0.0, 0.0, 3000.0), (5000.0, 0.0, 3000.0), (10000.0, 0.0, 3000.0)), False, False,
+        (first.start, first.end, second.end), reverse, False,
     )
     design = _sample_design()
     parts = (
         SpanObjectPart("F1-PB1-1", "F1-PB1-1.1", 1, "B1", first, design, True, False,
                        section="B400X800", parent_offset_mm=0.0),
         SpanObjectPart("F1-PB1-1", "F1-PB1-1.2", 2, "B2", second, design, False, True,
-                       section="B500X900", parent_offset_mm=5000.0),
+                       section="B500X900", parent_offset_mm=first.length),
     )
-    schedule = SpanScheduleMapping((SpanScheduleRecord(span, first, design, parts),), {}, {})
+    geometry = replace(first, end=second.end, path_points=span.path_points)
+    schedule = SpanScheduleMapping((SpanScheduleRecord(span, geometry, design, parts),), {}, {})
     frozen = {
         "F1-PB1-1.1": _frozen_controls((100.0, 200.0, 300.0), (400.0, 500.0, 600.0)),
         "F1-PB1-1.2": _frozen_controls((700.0, 800.0, 900.0), (1000.0, 1100.0, 1200.0)),
@@ -515,8 +569,9 @@ def test_mixed_section_children_use_their_own_frozen_control_row_ids(tmp_path: P
         region_controls_by_row_id=frozen,
     )
     result = exported.result_paths[0].read_text(encoding="ascii")
-    assert "1-2-3" in result
-    assert "7-8-9" in result
+    result_text = _text_entities(result)
+    assert [item["1"] for item in result_text][1::4] == (["3-2-1", "9-8-7"] if reverse else ["1-2-3", "7-8-9"])
+    assert {float(item["50"]) for item in result_text} == ({-53.130} if reverse else {0.0})
     assert "21-12-0" not in result
 
     with pytest.raises(KeyError, match="FROZEN_REGION_CONTROLS_MISSING_ROW: F1-PB1-1.1"):
