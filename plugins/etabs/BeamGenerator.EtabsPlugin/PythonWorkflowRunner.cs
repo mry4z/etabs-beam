@@ -150,7 +150,13 @@ internal sealed class PythonWorkflowRunner : IDisposable
 
         if (request.ExportRebarWorkbook)
         {
+            ValidateRebarFactor(request.TopRebarFactor, "上部纵筋（顶筋）");
+            ValidateRebarFactor(request.BottomRebarFactor, "底筋");
+            ValidateRebarFactor(request.StirrupFactor, "箍筋");
             startInfo.ArgumentList.Add("--export-rebar-workbook");
+            AddFactorArgument(startInfo, "--top-rebar-factor", request.TopRebarFactor);
+            AddFactorArgument(startInfo, "--bottom-rebar-factor", request.BottomRebarFactor);
+            AddFactorArgument(startInfo, "--stirrup-factor", request.StirrupFactor);
         }
 
         if (request.ExportBeamResultDxf)
@@ -161,6 +167,21 @@ internal sealed class PythonWorkflowRunner : IDisposable
         }
 
         return startInfo;
+    }
+
+    private static void AddFactorArgument(ProcessStartInfo startInfo, string flag, decimal value)
+    {
+        startInfo.ArgumentList.Add(flag);
+        startInfo.ArgumentList.Add(RebarDemandFactors.ToInvariantString(value));
+    }
+
+    private static void ValidateRebarFactor(decimal value, string label)
+    {
+        if (value < 1m)
+        {
+            throw new InvalidOperationException(
+                $"{label}放大系数无效。请输入大于或等于 1 的有限数字。");
+        }
     }
 
     private static string FormatCommand(ProcessStartInfo startInfo)

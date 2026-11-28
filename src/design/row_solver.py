@@ -408,7 +408,7 @@ def _compute_fit_region_hoop_choices(section, demand, region, engine):
     db = engine._final_main_db(region, section)
     depth = min(region.top.effective_depth_mm, region.bottom.effective_depth_mm)
     minimum = engine.code.minimum_transverse_area_per_spacing(section)
-    combo = max(minimum, demand.transverse_required_av_over_s_mm2_per_mm) + 2*demand.at_over_s_mm2_per_mm
+    combo = demand.required_combined_av_over_s_mm2_per_mm(minimum)
     for rank, diameter in enumerate(engine.project.ordered_stirrup_diameters()):
         if diameter < region.stirrup.diameter_mm:
             continue
@@ -723,8 +723,7 @@ def _economic_hoop_spacing_limits(section, demand, engine, diameter, *, max_main
 def _required_hoop_legs(section, demand, engine, diameter, spacing, *, max_main,
                         effective_depth):
     minimum_av = engine.code.minimum_transverse_area_per_spacing(section)
-    required_av = max(demand.transverse_required_av_over_s_mm2_per_mm, minimum_av)
-    combo = required_av + 2.0 * demand.at_over_s_mm2_per_mm
+    combo = demand.required_combined_av_over_s_mm2_per_mm(minimum_av)
     area = engine.project.catalog.area(diameter)
     if area / spacing + 1e-9 < demand.at_over_s_mm2_per_mm:
         return None
@@ -752,7 +751,6 @@ def _economic_hoop_trial(section, demand, engine, diameter, spacing, legs, *,
     if required_legs is None or legs < required_legs:
         return None
     minimum_av = engine.code.minimum_transverse_area_per_spacing(section)
-    required_av = max(demand.transverse_required_av_over_s_mm2_per_mm, minimum_av)
     area = engine.project.catalog.area(diameter)
     maximum, reason, limits, high = _economic_hoop_spacing_limits(
         section, demand, engine, diameter, max_main=max_main, effective_depth=effective_depth,
@@ -767,7 +765,7 @@ def _economic_hoop_trial(section, demand, engine, diameter, spacing, legs, *,
         governing_reason=reason,
         required_av_over_s_mm2_per_mm=demand.transverse_required_av_over_s_mm2_per_mm,
         minimum_av_over_s_mm2_per_mm=minimum_av,
-        required_combo_over_s_mm2_per_mm=required_av + 2.0 * demand.at_over_s_mm2_per_mm,
+        required_combo_over_s_mm2_per_mm=demand.required_combined_av_over_s_mm2_per_mm(minimum_av),
         final_main_bar_diameter_mm=max_main,
         high_shear=high,
         spacing_limits=limits,
@@ -816,8 +814,7 @@ def _indexed_supply_hoop_trial(section, demand, engine, diameter, spacing, legs,
         return None
     supply = supply_table.get(diameter, spacing, legs)
     minimum_av = engine.code.minimum_transverse_area_per_spacing(section)
-    required_av = max(demand.transverse_required_av_over_s_mm2_per_mm, minimum_av)
-    combo = required_av + 2.0 * demand.at_over_s_mm2_per_mm
+    combo = demand.required_combined_av_over_s_mm2_per_mm(minimum_av)
     if supply.provided_at_over_s + 1e-9 < demand.at_over_s_mm2_per_mm:
         return None
     maximum, reason, limits, high = _economic_hoop_spacing_limits(
@@ -971,8 +968,7 @@ def _ordinary_sb_supply_records(section, demand, common_spacings, engine, scope)
     if cached is not None:
         return cached
     minimum_av = engine.code.minimum_transverse_area_per_spacing(section)
-    required_av = max(demand.transverse_required_av_over_s_mm2_per_mm, minimum_av)
-    combo = required_av + 2.0 * demand.at_over_s_mm2_per_mm
+    combo = demand.required_combined_av_over_s_mm2_per_mm(minimum_av)
     # Populate an entry only when the original ordered traversal reaches it.
     # Failed calculations are never retained as negative results.
     value = (minimum_av, combo, {}, {})

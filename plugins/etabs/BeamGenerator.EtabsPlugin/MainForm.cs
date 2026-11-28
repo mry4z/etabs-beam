@@ -27,6 +27,9 @@ internal sealed partial class MainForm : Form
     private readonly CheckBox _exportRebarWorkbook = new();
     private readonly CheckBox _exportBeamResultDxf = new();
     private readonly ComboBox _dxfTextHeight = new();
+    private readonly TextBox _topRebarFactorText = new();
+    private readonly TextBox _bottomRebarFactorText = new();
+    private readonly TextBox _stirrupFactorText = new();
     private readonly RichTextBox _logText = new();
     private readonly Button _runButton = new();
     private readonly Button _cancelButton = new();
@@ -153,7 +156,7 @@ internal sealed partial class MainForm : Form
         {
             Dock = DockStyle.Fill,
             ColumnCount = 3,
-            RowCount = 9,
+            RowCount = 10,
             Padding = new Padding(12),
         };
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 135));
@@ -163,6 +166,7 @@ internal sealed partial class MainForm : Form
         {
             layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 36));
         }
+        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
@@ -214,8 +218,8 @@ internal sealed partial class MainForm : Form
         _exportBeamResultDxf.AutoSize = true;
         _exportBeamResultDxf.Anchor = AnchorStyles.Left;
         _dxfTextHeight.DropDownStyle = ComboBoxStyle.DropDownList;
-        _dxfTextHeight.Items.AddRange(new object[] { 25, 50, 75, 100 });
-        _dxfTextHeight.SelectedItem = 100;
+        _dxfTextHeight.Items.AddRange(DxfTextHeights.Options.Cast<object>().ToArray());
+        _dxfTextHeight.SelectedItem = DxfTextHeights.Default;
         _dxfTextHeight.Width = 70;
         _dxfTextHeight.Anchor = AnchorStyles.Left;
         outputOptions.Controls.AddRange(new Control[]
@@ -228,6 +232,20 @@ internal sealed partial class MainForm : Form
         });
         layout.Controls.Add(outputOptions, 1, 6);
         layout.SetColumnSpan(outputOptions, 2);
+
+        var rebarFactors = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            FlowDirection = FlowDirection.LeftToRight,
+            WrapContents = false,
+            AutoSize = true,
+            Anchor = AnchorStyles.Left,
+        };
+        AddFactorInput(rebarFactors, "上部纵筋（顶筋）", _topRebarFactorText);
+        AddFactorInput(rebarFactors, "下部纵筋（底筋）", _bottomRebarFactorText);
+        AddFactorInput(rebarFactors, "箍筋", _stirrupFactorText);
+        layout.Controls.Add(rebarFactors, 1, 7);
+        layout.SetColumnSpan(rebarFactors, 2);
 
         var actions = new FlowLayoutPanel
         {
@@ -250,14 +268,14 @@ internal sealed partial class MainForm : Form
         saveSettingsButton.Click += (_, _) => SaveSettings(showConfirmation: true);
         ConfigureTowerActions(actions);
         actions.Controls.AddRange(new Control[] { _runButton, _cancelButton, _openOutputButton, saveSettingsButton });
-        layout.Controls.Add(actions, 1, 7);
+        layout.Controls.Add(actions, 1, 8);
         layout.SetColumnSpan(actions, 2);
 
         _logText.Dock = DockStyle.Fill;
         _logText.ReadOnly = true;
         _logText.Font = new Font("Consolas", 9F);
         _logText.BackColor = Color.FromArgb(250, 250, 250);
-        layout.Controls.Add(_logText, 0, 8);
+        layout.Controls.Add(_logText, 0, 9);
         layout.SetColumnSpan(_logText, 3);
         page.Controls.Add(layout);
         return page;
@@ -284,6 +302,20 @@ internal sealed partial class MainForm : Form
         _selectionGrid.Columns["Diagnostics"].FillWeight = 200;
     }
 
+    private static void AddFactorInput(FlowLayoutPanel panel, string labelText, TextBox input)
+    {
+        panel.Controls.Add(new Label
+        {
+            Text = $"{labelText}放大系数",
+            AutoSize = true,
+            Anchor = AnchorStyles.Left,
+            Margin = new Padding(4, 7, 0, 0),
+        });
+        input.Width = 58;
+        input.Anchor = AnchorStyles.Left;
+        panel.Controls.Add(input);
+    }
+
     private void LoadSettings()
     {
         var settings = PluginSettingsStore.Load(out var warning);
@@ -299,10 +331,11 @@ internal sealed partial class MainForm : Form
         _exportExcel.Checked = settings.ExportExcel;
         _exportRebarWorkbook.Checked = settings.ExportRebarWorkbook;
         _exportBeamResultDxf.Checked = settings.ExportBeamResultDxf;
-        _dxfTextHeight.SelectedItem = new[] { 25, 50, 75, 100 }.Contains(settings.DxfTextHeight)
-            ? settings.DxfTextHeight
-            : 100;
+        _dxfTextHeight.SelectedItem = settings.DxfTextHeight;
         _etabsApiText.Text = settings.EtabsApiPath ?? "";
+        _topRebarFactorText.Text = settings.TopRebarFactorText ?? RebarDemandFactors.DefaultTopText;
+        _bottomRebarFactorText.Text = settings.BottomRebarFactorText ?? RebarDemandFactors.DefaultBottomText;
+        _stirrupFactorText.Text = settings.StirrupFactorText ?? RebarDemandFactors.DefaultStirrupText;
         UpdateRuntimeMode();
         if (!string.IsNullOrWhiteSpace(warning))
         {
@@ -325,9 +358,12 @@ internal sealed partial class MainForm : Form
                     ExportExcel = _exportExcel.Checked,
                     ExportRebarWorkbook = _exportRebarWorkbook.Checked,
                     ExportBeamResultDxf = _exportBeamResultDxf.Checked,
-                    DxfTextHeight = Convert.ToInt32(_dxfTextHeight.SelectedItem ?? 100),
+                    DxfTextHeight = Convert.ToInt32(_dxfTextHeight.SelectedItem ?? DxfTextHeights.Default),
                     DetailingPolicy = SelectedDetailingPolicyId,
                     EtabsApiPath = _etabsApiText.Text.Trim(),
+                    TopRebarFactorText = _topRebarFactorText.Text,
+                    BottomRebarFactorText = _bottomRebarFactorText.Text,
+                    StirrupFactorText = _stirrupFactorText.Text,
                 }
             );
             if (showConfirmation)
@@ -481,6 +517,11 @@ internal sealed partial class MainForm : Form
             return;
         }
 
+        var rebarOptionWasEnabled = _exportRebarWorkbook.Enabled;
+        var topFactorWasEnabled = _topRebarFactorText.Enabled;
+        var bottomFactorWasEnabled = _bottomRebarFactorText.Enabled;
+        var stirrupFactorWasEnabled = _stirrupFactorText.Enabled;
+
         RefreshModel();
 
         try
@@ -493,6 +534,16 @@ internal sealed partial class MainForm : Form
             if (!_snapshot.SupportedHost)
             {
                 throw new InvalidOperationException($"当前 ETABS 宿主版本不受支持：{_snapshot.HostVersion}");
+            }
+
+            var topRebarFactor = RebarDemandFactors.DefaultTop;
+            var bottomRebarFactor = RebarDemandFactors.DefaultBottom;
+            var stirrupFactor = RebarDemandFactors.DefaultStirrup;
+            if (_exportRebarWorkbook.Checked)
+            {
+                topRebarFactor = ParseRebarFactor(_topRebarFactorText, "上部纵筋（顶筋）");
+                bottomRebarFactor = ParseRebarFactor(_bottomRebarFactorText, "底筋");
+                stirrupFactor = ParseRebarFactor(_stirrupFactorText, "箍筋");
             }
 
             var installation = PortableWorkflowLocator.Locate();
@@ -545,13 +596,23 @@ internal sealed partial class MainForm : Form
                 expectedModel,
                 TowerCheck: false,
                 ExportBeamResultDxf: _exportBeamResultDxf.Checked,
-                DxfTextHeight: Convert.ToInt32(_dxfTextHeight.SelectedItem ?? 100),
-                DetailingPolicy: SelectedDetailingPolicyId
+                DxfTextHeight: Convert.ToInt32(_dxfTextHeight.SelectedItem ?? DxfTextHeights.Default),
+                DetailingPolicy: SelectedDetailingPolicyId,
+                TopRebarFactor: topRebarFactor,
+                BottomRebarFactor: bottomRebarFactor,
+                StirrupFactor: stirrupFactor
             );
 
             _runButton.Enabled = false;
             _towerCheckButton.Enabled = false;
             _towerGroupsButton.Enabled = false;
+            if (request.ExportRebarWorkbook)
+            {
+                _exportRebarWorkbook.Enabled = false;
+                _topRebarFactorText.Enabled = false;
+                _bottomRebarFactorText.Enabled = false;
+                _stirrupFactorText.Enabled = false;
+            }
             _cancelButton.Enabled = true;
             _openOutputButton.Enabled = false;
             _workflowCancellation = new CancellationTokenSource();
@@ -576,8 +637,25 @@ internal sealed partial class MainForm : Form
             _runButton.Enabled = true;
             _towerCheckButton.Enabled = true;
             _cancelButton.Enabled = false;
+            _exportRebarWorkbook.Enabled = rebarOptionWasEnabled;
+            _topRebarFactorText.Enabled = topFactorWasEnabled;
+            _bottomRebarFactorText.Enabled = bottomFactorWasEnabled;
+            _stirrupFactorText.Enabled = stirrupFactorWasEnabled;
             CloseAfterRecoveryIfRequested();
         }
+    }
+
+    private static decimal ParseRebarFactor(TextBox input, string label)
+    {
+        if (RebarDemandFactors.TryParse(input.Text, out var value))
+        {
+            return value;
+        }
+
+        input.Focus();
+        input.SelectAll();
+        throw new InvalidOperationException(
+            $"{label}放大系数无效。请输入大于或等于 1 的有限数字（例如 1.05）。");
     }
 
     private void CancelWorkflow()

@@ -48,9 +48,9 @@ internal static class PluginSettingsStore
                 defaults.ExportRebarWorkbook = loaded.ExportRebarWorkbook;
                 return defaults;
             }
-            if (loaded.DxfTextHeight is not (25 or 50 or 75 or 100))
+            if (!DxfTextHeights.Options.Contains(loaded.DxfTextHeight))
             {
-                loaded.DxfTextHeight = 100;
+                loaded.DxfTextHeight = DxfTextHeights.Default;
             }
             if (!DetailingPolicyIds.IsValid(loaded.DetailingPolicy))
             {

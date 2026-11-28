@@ -210,6 +210,8 @@ class RunManifest:
             "design_standard": summary_data.get("design_standard"),
             "export_units": summary_data.get("export_units"),
         }
+        if "rebar_demand_factors" in summary_data:
+            identity["rebar_demand_factors"] = summary_data["rebar_demand_factors"]
         input_fingerprint = fingerprint(identity)
         outputs = {
             name: (
@@ -248,6 +250,8 @@ class RunManifest:
             "outputs": outputs,
             "error": error,
         }
+        if "rebar_demand_factors" in summary_data:
+            manifest["rebar_demand_factors"] = summary_data["rebar_demand_factors"]
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self.registry_dir.mkdir(parents=True, exist_ok=True)
         local_path = self.output_dir / f"run_manifest_{self.run_id}.json"

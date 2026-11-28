@@ -39,6 +39,7 @@ from src.design.detailing import (
     ProjectDetailingPolicy,
     BeamDetailingResult,
     DetailingError,
+    normalize_rebar_demand_factors,
     coordinate_span_segment,
     resolve_detailing_profile,
 )
@@ -90,6 +91,8 @@ _REGION_CONTROL_FIELDS = frozenset(
         "middle_top_window_station_count", "middle_top_window_invalid_reason",
         "middle_top_window_invalid_values",
         "middle_top_demand_basis",
+        "effective_top_demand_mm2", "effective_bottom_demand_mm2",
+        "scaled_source_combo_demand_mm2_per_mm",
     }
 )
 ACCEPTED_WARNING_CODES = ("MIXED_SECTION_REVIEW_REQUIRED",)
@@ -726,6 +729,7 @@ def build_payload_from_schedule(
             for region_name, control in controls.items():
                 for key, value in control.items():
                     raw[f"{region_name}_{key}"] = value
+            _record_effective_control_audit(raw, controls, engine.rebar_demand_factors)
 
         skipped_reason = str(record.design.status_message or "").casefold()
         excluded_no_design = (
@@ -775,7 +779,11 @@ def build_payload_from_schedule(
 
         work_input = None
         try:
-            demands = tuple(_engine_demand(name, controls[name]) for name in REGIONS)
+            demands = tuple(
+                _engine_demand(name, controls[name], engine.rebar_demand_factors)
+                for name in REGIONS
+            )
+            _record_effective_region_demands(raw, demands)
             api_points = tuple(
                 point
                 for name in source_names
@@ -970,6 +978,7 @@ def build_payload_from_schedule(
         "final_rows": final_rows,
     }
     payload["metadata"]["schema_version"] = PAYLOAD_SCHEMA_VERSION
+    payload["metadata"]["rebar_demand_factors"] = dict(engine.rebar_demand_factors)
     payload["metadata"]["schedule_display_revision"] = PARENT_LABEL_REVISION
     directions = {}
     for record in schedule.records:
@@ -1533,12 +1542,36 @@ def redetail_payload(
                 else None
             ),
         )
+    recorded_factors = _payload_rebar_demand_factors(payload_metadata)
     if candidate_lookup_output_dir is not None:
         engine.candidate_lookup_output_dir = candidate_lookup_output_dir
+    source_parameters = payload_metadata.get("detailing_policy_parameters")
+    if (
+        not explicit_engine
+        and source_policy_id == DRAWING_V3_POLICY_ID
+        and isinstance(source_parameters, Mapping)
+        and "v3_coverage_schedule_enabled" in source_parameters
+    ):
+        coverage_enabled = source_parameters["v3_coverage_schedule_enabled"]
+        if not isinstance(coverage_enabled, bool):
+            raise DetailingError("V3_REPLAY_COVERAGE_FLAG_INVALID")
+        from src.design.v3 import V3_COVERAGE_SOLVER_REVISION_ID
+
+        expected_solver_revision = (
+            V3_COVERAGE_SOLVER_REVISION_ID
+            if coverage_enabled
+            else engine.coordination_solver_revision_id
+        )
+        source_solver_revision = payload_metadata.get("coordination_solver_revision_id")
+        if source_solver_revision is not None and source_solver_revision != expected_solver_revision:
+            raise DetailingError("V3_REPLAY_COVERAGE_SOLVER_REVISION_MISMATCH")
+        engine.v3_coverage_schedule_enabled = coverage_enabled
+        engine.coordination_solver_revision_id = expected_solver_revision
+        engine.detailing_policy_parameters["v3_coverage_schedule_enabled"] = coverage_enabled
+        engine.detailing_policy_parameters["coordination_solver_revision_id"] = expected_solver_revision
     if not explicit_engine and source_policy_id != LEGACY_DETAILING_POLICY_ID:
         source_revision_id = payload_metadata.get("detailing_policy_revision_id")
         target_revision_id = getattr(engine, "detailing_policy_revision_id", None)
-        source_parameters = payload_metadata.get("detailing_policy_parameters")
         target_parameters = getattr(engine, "detailing_policy_parameters", None)
         if (
             not source_revision_id
@@ -1629,6 +1662,7 @@ def redetail_payload(
                 }
                 for region in REGIONS
             }
+        _record_effective_control_audit(raw, controls, recorded_factors)
         common = {
             key: value
             for key, value in raw.items()
@@ -1695,7 +1729,9 @@ def redetail_payload(
             raw["engine_status"] = status
             raw.pop("engine_mode", None)
             raw_rows.append(raw)
-            review_rows.append(_empty_review_for_policy(engine, common, status, controls, engine.project))
+            review_rows.append(_empty_review_for_policy(
+                engine, common, status, controls, engine.project, demand_factors=recorded_factors,
+            ))
             final_rows.append(_empty_final_for_policy(engine, common, status, controls, engine.project))
             contexts.append((common, controls))
             detailing_results.append(None)
@@ -1727,23 +1763,31 @@ def redetail_payload(
                         str(common.get("beam_role", common.get("beam_type", "PB"))),
                         actual_frame_type=str(common.get("frame_type_input_effective", common.get("frame_type", ""))),
                     ),
-                    tuple(_engine_demand(region, controls[region]) for region in REGIONS),
+                    tuple(
+                        _engine_demand(region, controls[region], recorded_factors)
+                        for region in REGIONS
+                    ),
                     **_replay_detailing_context(raw, output.get("metadata", {}), detailing_profile),
                 )
+            _record_effective_region_demands(raw, input_data.regions)
             if getattr(engine, "etabs_design_results_only", False):
                 input_data = engine._etabs_only_input(input_data)
             work_input = input_data
             result = None
             pending_status = "DETAILING_PENDING"
             raw["engine_status"] = pending_status
-            review = _empty_review_for_policy(engine, common, pending_status, controls, engine.project)
+            review = _empty_review_for_policy(
+                engine, common, pending_status, controls, engine.project, demand_factors=recorded_factors,
+            )
             final = _empty_final_for_policy(engine, common, pending_status, controls, engine.project)
         except (DetailingError, ValueError) as exc:
             status = str(exc)
             raw["engine_status"] = status
             _record_candidate_search_audit(raw, exc)
             raw.pop("engine_mode", None)
-            review = _empty_review_for_policy(engine, common, status, controls, engine.project)
+            review = _empty_review_for_policy(
+                engine, common, status, controls, engine.project, demand_factors=recorded_factors,
+            )
             final = _empty_final_for_policy(engine, common, status, controls, engine.project)
             result = None
         raw_rows.append(raw)
@@ -1769,7 +1813,10 @@ def redetail_payload(
             raw_rows[index]["candidate_search_audit_json"] = json.dumps(
                 error["candidate_search_audit"], ensure_ascii=False,
             )
-        review_rows[index] = _empty_review_for_policy(engine, contexts[index][0], status, contexts[index][1], engine.project)
+        review_rows[index] = _empty_review_for_policy(
+            engine, contexts[index][0], status, contexts[index][1], engine.project,
+            demand_factors=recorded_factors,
+        )
         final_rows[index] = _empty_final_for_policy(engine, contexts[index][0], status, contexts[index][1], engine.project)
     for index, result in enumerate(initial_results):
         if result is None:
@@ -1797,7 +1844,9 @@ def redetail_payload(
             status = coordination_errors[index]
             raw_rows[index]["engine_status"] = status
             raw_rows[index].pop("engine_mode", None)
-            review_rows[index] = _empty_review_for_policy(engine, common, status, controls, engine.project)
+            review_rows[index] = _empty_review_for_policy(
+                engine, common, status, controls, engine.project, demand_factors=recorded_factors,
+            )
             final_rows[index] = _empty_final_for_policy(engine, common, status, controls, engine.project)
         elif result is not None and controls is not None:
             raw_rows[index]["engine_status"] = ("FEASIBLE_OPTIMIZATION_INCOMPLETE" if result.coordination_status == "FEASIBLE_OPTIMIZATION_INCOMPLETE" else "OK")
@@ -1823,6 +1872,7 @@ def redetail_payload(
     output["metadata"]["smf_end_max_spacing_mm"] = engine.project.smf_end_max_spacing_mm
     output["metadata"]["smf_max_longitudinal_ratio"] = engine.project.smf_max_longitudinal_ratio
     output["metadata"]["hanger_diameter_mm"] = engine.project.sb_hanger_diameter_mm
+    output["metadata"]["rebar_demand_factors"] = dict(recorded_factors)
     if revision_changed:
         history = list(output["metadata"].get("detailing_policy_replay_history", ()))
         history.append({
@@ -3916,12 +3966,42 @@ def _derive_support_face_contexts(
     return output
 
 
-def _engine_demand(name: str, control: Mapping[str, Any]) -> BeamRegionDemand:
+def _payload_rebar_demand_factors(metadata: Mapping[str, Any]) -> dict[str, float]:
+    recorded = metadata.get("rebar_demand_factors")
+    if recorded is None:
+        return normalize_rebar_demand_factors()
+    if not isinstance(recorded, Mapping):
+        raise DetailingError("REPLAY_REBAR_DEMAND_FACTORS_INVALID: expected an object")
+    values = {
+        name: recorded.get(name, 1.0)
+        for name in ("top_rebar_factor", "bottom_rebar_factor", "stirrup_factor")
+    }
+    try:
+        return normalize_rebar_demand_factors(**values)
+    except ValueError as exc:
+        raise DetailingError(f"REPLAY_REBAR_DEMAND_FACTORS_INVALID: {exc}") from exc
+
+
+def _engine_demand(
+    name: str,
+    control: Mapping[str, Any],
+    demand_factors: Mapping[str, Any] | None = None,
+) -> BeamRegionDemand:
+    factors = normalize_rebar_demand_factors(**dict(demand_factors or {}))
+
+    def scaled(value: Any, factor_name: str, field_name: str) -> float:
+        result = float(value) * factors[factor_name]
+        if not math.isfinite(result):
+            raise DetailingError(f"{field_name} effective demand is not finite")
+        return result
+
+    raw_top = float(control.get("top_demand_mm2", control["top_total_mm2"]))
+    raw_bottom = float(control["bottom_total_mm2"])
     return BeamRegionDemand(
         name=name,
         location_mm=float(control.get("top_demand_station_mm", control["top_total_station_mm"])),
-        as_top_total_mm2=float(control.get("top_demand_mm2", control["top_total_mm2"])),
-        as_bottom_total_mm2=float(control["bottom_total_mm2"]),
+        as_top_total_mm2=scaled(raw_top, "top_rebar_factor", "top rebar"),
+        as_bottom_total_mm2=scaled(raw_bottom, "bottom_rebar_factor", "bottom rebar"),
         av_over_s_mm2_per_mm=float(control["av_over_s"]),
         at_over_s_mm2_per_mm=float(control["at_over_s"]),
         al_torsion_mm2=float(control["al_mm2"]),
@@ -3945,10 +4025,62 @@ def _engine_demand(name: str, control: Mapping[str, Any]) -> BeamRegionDemand:
             f"{control.get('result_source') or 'GetSummaryResultsBeam_2'}.VMajorArea (Av/s)"
         ),
         as_flex_top_override_mm2=(
-            float(control["top_flex_mm2"]) if control.get("top_flex_mm2") is not None else None
+            scaled(control["top_flex_mm2"], "top_rebar_factor", "top flexural rebar")
+            if control.get("top_flex_mm2") is not None else None
         ),
-        as_flex_bottom_override_mm2=float(control["bottom_flex_mm2"]),
+        as_flex_bottom_override_mm2=scaled(
+            control["bottom_flex_mm2"], "bottom_rebar_factor", "bottom flexural rebar",
+        ),
+        stirrup_factor=factors["stirrup_factor"],
     )
+
+
+def _record_effective_region_demands(
+    raw_row: dict[str, Any], demands: Iterable[BeamRegionDemand],
+) -> None:
+    """Retain effective demand beside the unchanged projected source controls."""
+
+    for demand in demands:
+        raw_row[f"{demand.name}_effective_top_demand_mm2"] = demand.as_top_total_mm2
+        raw_row[f"{demand.name}_effective_bottom_demand_mm2"] = demand.as_bottom_total_mm2
+
+
+def _record_effective_control_audit(
+    raw_row: dict[str, Any],
+    controls: Mapping[str, Mapping[str, Any]] | None,
+    factors: Mapping[str, float],
+) -> None:
+    """Record scaled regional areas and source stirrup combo beside raw controls."""
+
+    if controls is None:
+        return
+    for region, control in controls.items():
+        top_value = (
+            control.get("top_demand_mm2")
+            if "top_demand_mm2" in control
+            else control.get("top_total_mm2")
+        )
+        bottom_value = control.get("bottom_total_mm2")
+        for suffix, value, factor_key in (
+            ("effective_top_demand_mm2", top_value, "top_rebar_factor"),
+            ("effective_bottom_demand_mm2", bottom_value, "bottom_rebar_factor"),
+        ):
+            try:
+                effective = float(value) * float(factors[factor_key])
+            except (TypeError, ValueError):
+                effective = None
+            raw_row[f"{region}_{suffix}"] = (
+                effective if effective is not None and math.isfinite(effective) else None
+            )
+        try:
+            scaled_combo = float(factors["stirrup_factor"]) * (
+                float(control["av_over_s"]) + 2.0 * float(control["at_over_s"])
+            )
+        except (KeyError, TypeError, ValueError):
+            scaled_combo = None
+        raw_row[f"{region}_scaled_source_combo_demand_mm2_per_mm"] = (
+            scaled_combo if scaled_combo is not None and math.isfinite(scaled_combo) else None
+        )
 
 
 def _detailing_input_status(common: Mapping[str, Any]) -> str:
@@ -4012,7 +4144,16 @@ def _review_row(common: Mapping[str, Any], controls: Mapping[str, Any], result: 
         demand_key = f"{face}_total_mm2" if result.mode.value == "NORMAL" else f"{face}_flex_mm2"
         if face == "top" and region_name == "middle" and result.mode.value == "NORMAL":
             demand_key = "top_demand_mm2" if "top_demand_mm2" in controls[region_name] else demand_key
-        row[f"{field}_required_mm2"] = controls[region_name][demand_key]
+        raw_required = controls[region_name][demand_key]
+        effective_required = (
+            region.demand.as_top_total_mm2 if face == "top"
+            else region.demand.as_bottom_total_mm2
+        ) if result.mode.value == "NORMAL" else (
+            region.as_flex_top_mm2 if face == "top" else region.as_flex_bottom_mm2
+        )
+        row[f"{field}_raw_required_mm2"] = raw_required
+        row[f"{field}_required_mm2"] = effective_required
+        row[f"{field}_effective_required_mm2"] = effective_required
         row[f"{field}_text"] = design.notation_for_face(face)
     for field, region_name in (
         ("s2_left", "left"),
@@ -4025,6 +4166,9 @@ def _review_row(common: Mapping[str, Any], controls: Mapping[str, Any], result: 
         row[f"{field}_av_required"] = stirrup.required_av_over_s_mm2_per_mm
         row[f"{field}_av_min"] = stirrup.minimum_av_over_s_mm2_per_mm
         row[f"{field}_combo_required"] = stirrup.required_combo_over_s_mm2_per_mm
+        row[f"{field}_combo_scaled_source_required"] = (
+            by_name[region_name].demand.scaled_source_combo_demand_mm2_per_mm
+        )
         row[f"{field}_combo_provided"] = stirrup.provided_av_over_s_mm2_per_mm
         row[f"{field}_at_provided"] = stirrup.provided_at_over_s_mm2_per_mm
         row[f"{field}_maximum_spacing_mm"] = stirrup.maximum_spacing_mm
@@ -4322,8 +4466,52 @@ def _empty_review_for_policy(
     status: str,
     controls: Mapping[str, Any] | None = None,
     project: Any = None,
+    demand_factors: Mapping[str, float] | None = None,
 ) -> dict[str, Any]:
     row = _empty_review(common, status, controls, project)
+    if controls:
+        factors = demand_factors if demand_factors is not None else getattr(engine, "rebar_demand_factors", {})
+        factor_fields = (
+            ("et1", "left", "top_total_mm2", "top_rebar_factor"),
+            ("t1", "middle", "top_demand_mm2", "top_rebar_factor"),
+            ("et2", "right", "top_total_mm2", "top_rebar_factor"),
+            ("eb1", "left", "bottom_total_mm2", "bottom_rebar_factor"),
+            ("b1", "middle", "bottom_total_mm2", "bottom_rebar_factor"),
+            ("eb2", "right", "bottom_total_mm2", "bottom_rebar_factor"),
+        )
+        for field, region, control_name, factor_name in factor_fields:
+            region_controls = controls.get(region, {})
+            value = region_controls.get(control_name)
+            if field == "t1" and control_name not in region_controls:
+                value = region_controls.get("top_total_mm2")
+            try:
+                effective = float(value) * float(factors.get(factor_name, 1.0))
+            except (TypeError, ValueError):
+                effective = None
+            row[f"{field}_raw_required_mm2"] = row.get(f"{field}_required_mm2")
+            row[f"{field}_required_mm2"] = (
+                effective if effective is not None and math.isfinite(effective) else None
+            )
+            row[f"{field}_effective_required_mm2"] = (
+                effective if effective is not None and math.isfinite(effective) else None
+            )
+        fc = _safe_float(common.get("fc_mpa"), float("nan"))
+        width = _safe_float(common.get("width_mm"), float("nan"))
+        fyt = _safe_float(common.get("fyt_mpa"), float("nan"))
+        if math.isfinite(fc) and fc > 0 and math.isfinite(width) and width > 0 and math.isfinite(fyt) and fyt > 0:
+            minimum_av = max(0.062 * math.sqrt(fc) * width / fyt, 0.35 * width / fyt)
+            for field, region in (("s2_left", "left"), ("s1", "middle"), ("s2_right", "right")):
+                region_controls = controls.get(region, {})
+                try:
+                    av = float(region_controls["av_over_s"])
+                    at = float(region_controls["at_over_s"])
+                    scaled_source = float(factors.get("stirrup_factor", 1.0)) * (av + 2.0 * at)
+                    governing_combo = max(scaled_source, max(av, minimum_av) + 2.0 * at)
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if math.isfinite(scaled_source) and math.isfinite(governing_combo):
+                    row[f"{field}_combo_scaled_source_required"] = scaled_source
+                    row[f"{field}_combo_required"] = governing_combo
     if _engine_detailing_policy(engine) == DRAWING_V3_POLICY_ID:
         return _clear_v3_unselected_design_fields(row)
     return row

@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.Json.Serialization;
 
 namespace BeamGenerator.EtabsPlugin;
@@ -102,9 +103,38 @@ internal sealed class PluginSettings
 
     public bool ExportBeamResultDxf { get; set; }
 
-    public int DxfTextHeight { get; set; } = 100;
+    public int DxfTextHeight { get; set; } = DxfTextHeights.Default;
 
     public string DetailingPolicy { get; set; } = DetailingPolicyIds.Default;
+
+    public string TopRebarFactorText { get; set; } = RebarDemandFactors.DefaultTopText;
+
+    public string BottomRebarFactorText { get; set; } = RebarDemandFactors.DefaultBottomText;
+
+    public string StirrupFactorText { get; set; } = RebarDemandFactors.DefaultStirrupText;
+}
+
+internal static class DxfTextHeights
+{
+    public const int Default = 100;
+    public static readonly int[] Options = { 25, 50, 75, 100, 125, 150, 200, 250, 300 };
+}
+
+internal static class RebarDemandFactors
+{
+    public const string DefaultTopText = "1.05";
+    public const string DefaultBottomText = "1.15";
+    public const string DefaultStirrupText = "1.10";
+
+    public const decimal DefaultTop = 1.05m;
+    public const decimal DefaultBottom = 1.15m;
+    public const decimal DefaultStirrup = 1.10m;
+
+    public static bool TryParse(string? text, out decimal value) =>
+        decimal.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out value)
+        && value >= 1m;
+
+    public static string ToInvariantString(decimal value) => value.ToString(CultureInfo.InvariantCulture);
 }
 
 internal static class DetailingPolicyIds
@@ -140,6 +170,9 @@ internal sealed record WorkflowRunRequest(
     bool TowerCreateGroups = false,
     string TowerPlanPath = "",
     bool ExportBeamResultDxf = false,
-    int DxfTextHeight = 100,
-    string DetailingPolicy = DetailingPolicyIds.Default
+    int DxfTextHeight = DxfTextHeights.Default,
+    string DetailingPolicy = DetailingPolicyIds.Default,
+    decimal TopRebarFactor = RebarDemandFactors.DefaultTop,
+    decimal BottomRebarFactor = RebarDemandFactors.DefaultBottom,
+    decimal StirrupFactor = RebarDemandFactors.DefaultStirrup
 );

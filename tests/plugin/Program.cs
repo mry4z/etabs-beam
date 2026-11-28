@@ -20,11 +20,22 @@ Check(new PluginSettings().DxfTextHeight == 100, "plugin UI DXF text height defa
 Check(baseline.DxfTextHeight == 100, "workflow request DXF text height default");
 Check(new PluginSettings().DetailingPolicy == DetailingPolicyIds.DrawingV3, "plugin UI detailing policy defaults to V3");
 Check(baseline.DetailingPolicy == DetailingPolicyIds.DrawingV3, "workflow request detailing policy defaults to V3");
+Check(new PluginSettings().TopRebarFactorText == "1.05", "top rebar factor text default");
+Check(new PluginSettings().BottomRebarFactorText == "1.15", "bottom rebar factor text default");
+Check(new PluginSettings().StirrupFactorText == "1.10", "stirrup factor text default");
+Check(baseline.TopRebarFactor == 1.05m && baseline.BottomRebarFactor == 1.15m && baseline.StirrupFactor == 1.10m,
+    "workflow request factor defaults");
+Check(RebarDemandFactors.TryParse("1.25", out var parsedFactor) && parsedFactor == 1.25m,
+    "factor parser accepts invariant decimal values at least one");
+foreach (var invalidFactor in new string?[] { null, "", "NaN", "Infinity", "0.99", "1,05" })
+{
+    Check(!RebarDemandFactors.TryParse(invalidFactor, out _), $"factor parser rejects invalid value: {invalidFactor ?? "<null>"}");
+}
 var cases = new[]
 {
     baseline,
     baseline with { TowerCheck = true, TowerPreflightOnly = true, ExportExcel = false, ExportRebarWorkbook = false },
-    baseline with { TowerCheck = true, TowerContinueOnReview = true },
+    baseline with { TowerCheck = true, TowerContinueOnReview = true, ExportExcel = false, ExportRebarWorkbook = false },
     baseline with { TowerCheck = true, TowerCreateGroups = true, TowerPlanPath = "审查 计划.json", ExportExcel = false, ExportRebarWorkbook = false },
 };
 foreach (var request in cases)
@@ -38,6 +49,10 @@ foreach (var request in cases)
     Check(arguments.Contains("--tower-continue-on-review") == request.TowerContinueOnReview, "review opt-in flag");
     Check(arguments.Contains("--allow-tower-group-mutation") == request.TowerCreateGroups, "group opt-in flag");
     Check(arguments.Contains("--tower-create-groups") == request.TowerCreateGroups, "group action flag");
+    Check(arguments.Contains("--export-rebar-workbook") == request.ExportRebarWorkbook, "rebar workbook flag follows the option");
+    var factorFlags = new[] { "--top-rebar-factor", "--bottom-rebar-factor", "--stirrup-factor" };
+    Check(factorFlags.All(arguments.Contains) == request.ExportRebarWorkbook,
+        "rebar factors are passed only when the workbook is enabled");
     Check(!arguments.Intersect(new[] { "--writeback", "--run-analysis", "--run-design", "--save" }).Any(), "no unrelated mutation flags");
     Check(arguments.Contains("--detailing-policy") == !request.TowerCheck, "detailing policy is only passed for ordinary generation");
     if (!request.TowerCheck)
@@ -53,11 +68,45 @@ var legacyArguments = PythonWorkflowRunner.BuildStartInfo(
 ).ArgumentList;
 var legacyPolicyIndex = legacyArguments.IndexOf("--detailing-policy");
 Check(legacyArguments[legacyPolicyIndex + 1] == "legacy", "legacy detailing strategy remains selectable");
-var dxfRequest = baseline with { ExportBeamResultDxf = true, DxfTextHeight = 75 };
+var factorRequest = baseline with
+{
+    TopRebarFactor = 1.2345m,
+    BottomRebarFactor = 2.5m,
+    StirrupFactor = 1.10m,
+};
+var factorArguments = PythonWorkflowRunner.BuildStartInfo(factorRequest).ArgumentList;
+foreach (var (flag, expected) in new[]
+{
+    ("--top-rebar-factor", "1.2345"),
+    ("--bottom-rebar-factor", "2.5"),
+    ("--stirrup-factor", "1.10"),
+})
+{
+    var index = factorArguments.IndexOf(flag);
+    Check(index >= 0 && factorArguments[index + 1] == expected,
+        $"runner passes invariant factor {flag}={expected}");
+}
+var noRebarArguments = PythonWorkflowRunner.BuildStartInfo(
+    factorRequest with { ExportRebarWorkbook = false, TopRebarFactor = 0m, BottomRebarFactor = 0m, StirrupFactor = 0m }
+).ArgumentList;
+Check(!noRebarArguments.Contains("--export-rebar-workbook")
+    && !noRebarArguments.Intersect(new[] { "--top-rebar-factor", "--bottom-rebar-factor", "--stirrup-factor" }).Any(),
+    "non-rebar workflows ignore factor values");
+var invalidRequestRejected = false;
+try
+{
+    _ = PythonWorkflowRunner.BuildStartInfo(baseline with { TopRebarFactor = 0.99m });
+}
+catch (InvalidOperationException exception)
+{
+    invalidRequestRejected = exception.Message.Contains("上部纵筋（顶筋）", StringComparison.Ordinal);
+}
+Check(invalidRequestRejected, "runner rejects below-one factor with field-specific message");
+var dxfRequest = baseline with { ExportBeamResultDxf = true, DxfTextHeight = 300 };
 var dxfArguments = PythonWorkflowRunner.BuildStartInfo(dxfRequest).ArgumentList;
 Check(dxfArguments.Contains("--export-beam-result-dxf"), "beam DXF export flag");
 var dxfHeightIndex = dxfArguments.IndexOf("--dxf-text-height");
-Check(dxfHeightIndex >= 0 && dxfArguments[dxfHeightIndex + 1] == "75", "beam DXF text height");
+Check(dxfHeightIndex >= 0 && dxfArguments[dxfHeightIndex + 1] == "300", "beam DXF text height");
 Check(!PythonWorkflowRunner.BuildStartInfo(baseline).ArgumentList.Contains("--export-beam-result-dxf"), "baseline omits DXF flag");
 Console.WriteLine($"PASS: {cases.Length} offline plugin request cases and policy forwarding (no ETABS attachment).");
 
@@ -69,14 +118,19 @@ try
     var defaults = PluginSettingsStore.Load(out _);
     Check(defaults.DxfTextHeight == 100, "new settings DXF text height default");
     Check(defaults.DetailingPolicy == DetailingPolicyIds.Default, "new settings detailing policy default");
+    Check(defaults.TopRebarFactorText == "1.05" && defaults.BottomRebarFactorText == "1.15"
+        && defaults.StirrupFactorText == "1.10", "new settings factor defaults");
     File.WriteAllText(settingsPath, "{\"SchemaVersion\":3}");
     Check(PluginSettingsStore.Load(out _).DetailingPolicy == DetailingPolicyIds.Default,
         "older settings without a detailing policy default to drawing rules");
+    var missingFactorSettings = PluginSettingsStore.Load(out _);
+    Check(missingFactorSettings.TopRebarFactorText == "1.05" && missingFactorSettings.BottomRebarFactorText == "1.15"
+        && missingFactorSettings.StirrupFactorText == "1.10", "older settings without factors load defaults");
     PluginSettingsStore.Save(new PluginSettings { SchemaVersion = 4, DxfTextHeight = 17, DetailingPolicy = "invalid" });
     var invalidSettings = PluginSettingsStore.Load(out _);
     Check(invalidSettings.DxfTextHeight == 100, "invalid settings fallback to 100");
     Check(invalidSettings.DetailingPolicy == DetailingPolicyIds.Default, "invalid detailing policy falls back to drawing rules");
-    foreach (var validHeight in new[] { 25, 50, 75, 100 })
+    foreach (var validHeight in new[] { 25, 50, 75, 100, 125, 150, 200, 250, 300 })
     {
         PluginSettingsStore.Save(new PluginSettings { SchemaVersion = 4, DxfTextHeight = validHeight });
         Check(PluginSettingsStore.Load(out _).DxfTextHeight == validHeight,
@@ -88,6 +142,16 @@ try
         Check(PluginSettingsStore.Load(out _).DetailingPolicy == policy,
             $"valid detailing policy is persisted: {policy}");
     }
+    PluginSettingsStore.Save(new PluginSettings
+    {
+        SchemaVersion = 4,
+        TopRebarFactorText = "1.2345",
+        BottomRebarFactorText = "1,15",
+        StirrupFactorText = "",
+    });
+    var savedFactors = PluginSettingsStore.Load(out _);
+    Check(savedFactors.TopRebarFactorText == "1.2345" && savedFactors.BottomRebarFactorText == "1,15"
+        && savedFactors.StirrupFactorText == "", "factor text values persist without normalization");
 }
 finally
 {

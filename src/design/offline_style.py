@@ -361,11 +361,7 @@ class OfflineStyleLibrary:
         )
         minimum = engine.code.minimum_transverse_area_per_spacing(input_data.section)
         return max(
-            (
-                max(region.transverse_required_av_over_s_mm2_per_mm, minimum)
-                + 2.0 * region.at_over_s_mm2_per_mm
-            )
-            / minimum
+            region.required_combined_av_over_s_mm2_per_mm(minimum) / minimum
             for region in selected
         )
 

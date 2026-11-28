@@ -6,14 +6,14 @@ import json
 from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 
 from src.core.beam_line_span_analyzer import BeamLineSpanSettings, analyze_beam_lines
 from src.core.continuity_analyzer import ContinuityAnalyzer
 from src.core.model_writeback import build_writeback_plan, exclude_writeback_objects
 from src.core.section_review import build_multi_section_span_records, write_multi_section_span_audit
 from src.core.topology_audit import build_requires_split_records, write_requires_split_audit
-from src.design.detailing import make_fresh_detailing_engine
+from src.design.detailing import fresh_rebar_demand_factors, make_fresh_detailing_engine
 from src.design.offline_style import (
     DRAWING_POLICY_REVISION_R8_ID,
     DRAWING_POLICY_REVISION_R9_ID,
@@ -66,10 +66,15 @@ def run_snapshot_workflow(
     output_dir: Path,
     *,
     progress: Callable[[int, str], None] | None = None,
+    demand_factors: Mapping[str, float] | None = None,
 ) -> dict[str, Any]:
     """Run the production read-only consumers without attaching to ETABS."""
 
     _validate_snapshot_arguments(args)
+    demand_factors = dict(demand_factors or fresh_rebar_demand_factors({
+        name: getattr(args, name, None)
+        for name in ("top_rebar_factor", "bottom_rebar_factor", "stirrup_factor")
+    }))
     detailing_policy_id = (
         getattr(args, "detailing_policy", None) or config.design.detailing_policy
     )
@@ -320,6 +325,7 @@ def run_snapshot_workflow(
                     layout_dictionary_path=config.design.layout_dictionary_path,
                     candidate_lookup=config.design.candidate_lookup,
                     candidate_lookup_output_dir=output_dir / "_data",
+                    **demand_factors,
                 ),
                 detailing_policy_id=detailing_policy_id,
                 v3_coverage_schedule=v3_coverage_schedule,
@@ -429,6 +435,8 @@ def run_snapshot_workflow(
         "record_sample": list(structural.records[:5]),
         "design_result_beams": 0 if designs is None else len(designs),
     }
+    if getattr(args, "export_rebar_workbook", False):
+        summary["rebar_demand_factors"] = demand_factors
     if beam_dxf_export is not None:
         summary["beam_result_dxf_issues"] = [asdict(issue) for issue in beam_dxf_export.issues]
         summary["beam_result_dxf_summary"] = [asdict(item) for item in beam_dxf_export.summaries]

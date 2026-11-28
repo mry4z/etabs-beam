@@ -893,7 +893,7 @@ def test_tower_suffixes_and_ordinary_hyphen_stories_are_not_overmerged(tmp_path:
 def test_text_height_controls_layout_spacing_and_rotation_remains_readable(tmp_path: Path) -> None:
     beam = _beam()
     schedule = _schedule(beam, _sample_design())
-    for height in (25, 50, 75, 100):
+    for height in (25, 50, 75, 100, 125, 150, 200, 250, 300):
         exported = export_beam_result_and_section_dxfs(
             schedule,
             [beam],
@@ -904,6 +904,7 @@ def test_text_height_controls_layout_spacing_and_rotation_remains_readable(tmp_p
         text = exported.result_paths[0].read_text(encoding="ascii")
         assert f"40\n{height:.3f}" in text
         assert f"21\n{height * 2.25:.3f}" in text
+        assert f"40\n{height:.3f}" in exported.section_paths[0].read_text(encoding="ascii")
 
     diagonal = BeamGeometry(
         "BD",

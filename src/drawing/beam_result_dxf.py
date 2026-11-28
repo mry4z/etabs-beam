@@ -35,6 +35,8 @@ from src.excel_span_adapter import SpanObjectPart, SpanScheduleMapping, SpanSche
 from src.utils.beam_display_direction import parent_label_direction
 from src.utils.geometry import Point3D, distance
 
+DXF_TEXT_HEIGHTS_MM = (25, 50, 75, 100, 125, 150, 200, 250, 300)
+
 _RESULT_LAYERS = (
     ("col", 2),
     ("BEAM_RESULT_LINE", 7),
@@ -122,8 +124,9 @@ def export_beam_result_and_section_dxfs(
 ) -> BeamDxfExport:
     """Write calculation-result and section-only DXFs for every story."""
 
-    if text_height not in {25.0, 50.0, 75.0, 100.0}:
-        raise ValueError("DXF text height must be one of 25, 50, 75 or 100 mm.")
+    if text_height not in DXF_TEXT_HEIGHTS_MM:
+        supported_heights = ", ".join(map(str, DXF_TEXT_HEIGHTS_MM))
+        raise ValueError(f"DXF text height must be one of these values in mm: {supported_heights}.")
     policy_id = detailing_policy_id or schedule.detailing_policy_id
     if policy_id not in SUPPORTED_DETAILING_POLICY_IDS:
         raise ValueError(f"Unsupported detailing policy: {policy_id}")

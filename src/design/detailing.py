@@ -62,6 +62,50 @@ class DetailingError(ValueError):
     """Raised when a beam cannot be detailed with the selected project rules."""
 
 
+DEFAULT_FRESH_REBAR_DEMAND_FACTORS = {
+    "top_rebar_factor": 1.05,
+    "bottom_rebar_factor": 1.15,
+    "stirrup_factor": 1.10,
+}
+
+
+def normalize_rebar_demand_factors(
+    top_rebar_factor: float = 1.0,
+    bottom_rebar_factor: float = 1.0,
+    stirrup_factor: float = 1.0,
+) -> dict[str, float]:
+    """Validate and normalize the three public demand factors."""
+
+    normalized: dict[str, float] = {}
+    for name, value in {
+        "top_rebar_factor": top_rebar_factor,
+        "bottom_rebar_factor": bottom_rebar_factor,
+        "stirrup_factor": stirrup_factor,
+    }.items():
+        if isinstance(value, bool):
+            raise ValueError(f"{name} must be finite and >= 1")
+        try:
+            number = float(value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{name} must be finite and >= 1") from exc
+        if not math.isfinite(number) or number < 1.0:
+            raise ValueError(f"{name} must be finite and >= 1")
+        normalized[name] = number
+    return normalized
+
+
+def fresh_rebar_demand_factors(overrides: dict[str, Any] | None = None) -> dict[str, float]:
+    """Resolve CLI/API overrides against the production fresh-run defaults."""
+
+    factors = dict(DEFAULT_FRESH_REBAR_DEMAND_FACTORS)
+    for name, value in (overrides or {}).items():
+        if name not in factors:
+            raise ValueError(f"unknown rebar demand factor: {name}")
+        if value is not None:
+            factors[name] = value
+    return normalize_rebar_demand_factors(**factors)
+
+
 R7_SPAN_CACHE_MAX_ENTRIES = 4096
 
 
@@ -510,6 +554,7 @@ class BeamRegionDemand:
     capacity_shear_demand_kN: float | None = None
     capacity_shear_source: str = ""
     capacity_shear_vc_zero: bool = False
+    stirrup_factor: float = 1.0
 
     def __post_init__(self) -> None:
         for label, value in (
@@ -527,7 +572,8 @@ class BeamRegionDemand:
             raise DetailingError("AsFlexBottom override 不能为负数。")
         if self.capacity_shear_av_over_s_mm2_per_mm is not None and self.capacity_shear_av_over_s_mm2_per_mm < 0:
             raise DetailingError("capacity shear Av/s 不能为负数。")
-
+        if not math.isfinite(float(self.stirrup_factor)) or float(self.stirrup_factor) < 1.0:
+            raise DetailingError("stirrup_factor must be finite and >= 1")
     @property
     def as_flex_top_mm2(self) -> float:
         if self.as_flex_top_override_mm2 is not None:
@@ -554,6 +600,24 @@ class BeamRegionDemand:
         if self.capacity_shear_av_over_s_mm2_per_mm is None:
             return self.shear_source
         return f"{self.shear_source}; {self.capacity_shear_source or 'SMF capacity shear'}"
+
+    def required_combined_av_over_s_mm2_per_mm(self, minimum_av_over_s: float) -> float:
+        """Return the scaled total combo demand without scaling independent limits."""
+
+        scaled_raw_combo = self.scaled_source_combo_demand_mm2_per_mm
+        if not math.isfinite(scaled_raw_combo):
+            raise DetailingError("effective stirrup combo demand is not finite")
+        actual_shear_combo = (
+            max(self.transverse_required_av_over_s_mm2_per_mm, minimum_av_over_s)
+            + 2.0 * self.at_over_s_mm2_per_mm
+        )
+        return max(scaled_raw_combo, actual_shear_combo)
+
+    @property
+    def scaled_source_combo_demand_mm2_per_mm(self) -> float:
+        return self.stirrup_factor * (
+            self.av_over_s_mm2_per_mm + 2.0 * self.at_over_s_mm2_per_mm
+        )
 
 
 @dataclass(frozen=True)
@@ -947,6 +1011,9 @@ class BeamDetailingEngine:
         layout_dictionary_bank: Any | None = None,
         layout_dictionary_path: str | Path | None = None,
         candidate_lookup_provider: Any | None = None,
+        top_rebar_factor: float = 1.0,
+        bottom_rebar_factor: float = 1.0,
+        stirrup_factor: float = 1.0,
     ) -> None:
         if detailing_policy_id not in {"legacy", DRAWING_POLICY_ID, DRAWING_V3_POLICY_ID}:
             raise DetailingError(f"DETAILING_POLICY_UNKNOWN: {detailing_policy_id}")
@@ -1045,6 +1112,12 @@ class BeamDetailingEngine:
             self.project = base_project
         self.detailing_policy_id = detailing_policy_id
         self.detailing_policy_revision_id = resolved_revision_id
+        self.rebar_demand_factors = normalize_rebar_demand_factors(
+            top_rebar_factor, bottom_rebar_factor, stirrup_factor,
+        )
+        self.top_rebar_factor = self.rebar_demand_factors["top_rebar_factor"]
+        self.bottom_rebar_factor = self.rebar_demand_factors["bottom_rebar_factor"]
+        self.stirrup_factor = self.rebar_demand_factors["stirrup_factor"]
         self.avoid_two_row_4_3 = (v3_policy or (
             drawing_policy
             and resolved_revision_id in {
@@ -2003,8 +2076,7 @@ class BeamDetailingEngine:
                 ),
             )
             minimum_av = self.code.minimum_transverse_area_per_spacing(section)
-            required_av = max(region.demand.transverse_required_av_over_s_mm2_per_mm, minimum_av)
-            required_combo = required_av + 2.0 * region.demand.at_over_s_mm2_per_mm
+            required_combo = region.demand.required_combined_av_over_s_mm2_per_mm(minimum_av)
             if (
                 region.stirrup.spacing_mm > maximum + 1e-9
                 or region.stirrup.provided_at_over_s_mm2_per_mm + 1e-9 < region.demand.at_over_s_mm2_per_mm
@@ -2382,8 +2454,7 @@ class BeamDetailingEngine:
         allowed_spacings = self.project.allowed_spacings_for(section, demand.name)
         spacing_limits: list[tuple[float, str]] = []
         minimum_av = self.code.minimum_transverse_area_per_spacing(section)
-        required_av = max(demand.transverse_required_av_over_s_mm2_per_mm, minimum_av)
-        combo = required_av + 2.0 * demand.at_over_s_mm2_per_mm
+        combo = demand.required_combined_av_over_s_mm2_per_mm(minimum_av)
         minimum_legs = max(2, self.code.minimum_legs(section, demand.name))
         preferred_legs = max(minimum_legs, self.project.preferred_stirrup_legs(section))
         if preferred_legs % 2:
@@ -2526,8 +2597,7 @@ class BeamDetailingEngine:
                 key=lambda control: control[0],
             )
             combo = max(
-                max(demand.transverse_required_av_over_s_mm2_per_mm, minimum_av)
-                + 2.0 * demand.at_over_s_mm2_per_mm
+                demand.required_combined_av_over_s_mm2_per_mm(minimum_av)
                 for demand in demands
             )
             for spacing in sorted(allowed_spacings, reverse=True):
@@ -2539,8 +2609,7 @@ class BeamDetailingEngine:
                     if any(
                         provided_at + 1e-9 < demand.at_over_s_mm2_per_mm
                         or provided_combo + 1e-9
-                        < max(demand.transverse_required_av_over_s_mm2_per_mm, minimum_av)
-                        + 2.0 * demand.at_over_s_mm2_per_mm
+                        < demand.required_combined_av_over_s_mm2_per_mm(minimum_av)
                         for demand in demands
                     ):
                         return None
@@ -3333,6 +3402,9 @@ def make_detailing_engine(
     layout_dictionary_bank: Any | None = None,
     layout_dictionary_path: str | Path | None = None,
     candidate_lookup_provider: Any | None = None,
+    top_rebar_factor: float = 1.0,
+    bottom_rebar_factor: float = 1.0,
+    stirrup_factor: float = 1.0,
 ) -> BeamDetailingEngine:
     """Construct a legacy or approved offline drawing-policy engine.
 
@@ -3351,6 +3423,9 @@ def make_detailing_engine(
         layout_dictionary_bank=layout_dictionary_bank,
         layout_dictionary_path=layout_dictionary_path,
         candidate_lookup_provider=candidate_lookup_provider,
+        top_rebar_factor=top_rebar_factor,
+        bottom_rebar_factor=bottom_rebar_factor,
+        stirrup_factor=stirrup_factor,
     )
 
 
@@ -3360,6 +3435,9 @@ def make_fresh_detailing_engine(
     layout_dictionary_path: str | Path | None = None,
     candidate_lookup: str = "off",
     candidate_lookup_output_dir: str | Path | None = None,
+    top_rebar_factor: float = 1.0,
+    bottom_rebar_factor: float = 1.0,
+    stirrup_factor: float = 1.0,
 ) -> BeamDetailingEngine:
     """Construct the engine for a fresh production run.
 
@@ -3378,6 +3456,9 @@ def make_fresh_detailing_engine(
             detailing_policy_id=detailing_policy_id,
             detailing_policy_revision_id=DRAWING_V3_REVISION_ID,
             candidate_lookup_provider=LookupCatalog(),
+            top_rebar_factor=top_rebar_factor,
+            bottom_rebar_factor=bottom_rebar_factor,
+            stirrup_factor=stirrup_factor,
         )
         engine.candidate_lookup_mode = candidate_lookup
         engine.candidate_lookup_output_dir = candidate_lookup_output_dir
@@ -3391,18 +3472,29 @@ def make_fresh_detailing_engine(
             from .lookup_catalog import LookupCatalog
             engine = make_detailing_engine(detailing_policy_id=detailing_policy_id,
                 detailing_policy_revision_id=DRAWING_POLICY_REVISION_R9_ID,
-                candidate_lookup_provider=LookupCatalog())
+                candidate_lookup_provider=LookupCatalog(),
+                top_rebar_factor=top_rebar_factor,
+                bottom_rebar_factor=bottom_rebar_factor,
+                stirrup_factor=stirrup_factor)
             engine.candidate_lookup_output_dir = candidate_lookup_output_dir
             return engine
         return make_detailing_engine(
             detailing_policy_id=detailing_policy_id,
             detailing_policy_revision_id=DRAWING_POLICY_REVISION_R8_ID,
             layout_dictionary_path=layout_dictionary_path,
+            top_rebar_factor=top_rebar_factor,
+            bottom_rebar_factor=bottom_rebar_factor,
+            stirrup_factor=stirrup_factor,
         )
     if detailing_policy_id == "legacy" and layout_dictionary_path is None:
         if candidate_lookup != "off":
             raise DetailingError("CANDIDATE_LOOKUP_REQUIRES_DRAWING_POLICY")
-        return make_detailing_engine(detailing_policy_id=detailing_policy_id)
+        return make_detailing_engine(
+            detailing_policy_id=detailing_policy_id,
+            top_rebar_factor=top_rebar_factor,
+            bottom_rebar_factor=bottom_rebar_factor,
+            stirrup_factor=stirrup_factor,
+        )
     if layout_dictionary_path is not None:
         raise DetailingError("LAYOUT_DICTIONARY_REQUIRES_DRAWING_POLICY")
     raise DetailingError(f"DETAILING_POLICY_UNKNOWN: {detailing_policy_id}")

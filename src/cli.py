@@ -43,11 +43,14 @@ from src.core.section_review import (
 )
 from src.core.topology_audit import build_requires_split_records, write_requires_split_audit
 from src.core.tower_assignment import compact_tower_assignment_summary
-from src.drawing.beam_result_dxf import export_beam_result_and_section_dxfs
+from src.drawing.beam_result_dxf import DXF_TEXT_HEIGHTS_MM, export_beam_result_and_section_dxfs
 from src.drawing.calculation_span_overrides import calculation_topology
 from src.drawing.dxf_export import export_requires_split_dxf, export_structural_spans_csv, export_structural_spans_dxf
 from src.design.etabs_result import EtabsResultProvider
-from src.design.detailing import make_fresh_detailing_engine
+from src.design.detailing import (
+    fresh_rebar_demand_factors,
+    make_fresh_detailing_engine,
+)
 from src.design.offline_style import (
     DRAWING_POLICY_REVISION_R7_ID,
     DRAWING_POLICY_REVISION_R8_ID,
@@ -77,6 +80,13 @@ from src.rebar_workbook import (
 )
 from src.run_manifest import RunManifest, artifact_record, resolve_model_file, sha256_file
 from src.tower_preflight import run_tower_preflight, validate_tower_options
+
+
+def _fresh_demand_factors(args: argparse.Namespace) -> dict[str, float]:
+    return fresh_rebar_demand_factors({
+        name: getattr(args, name, None)
+        for name in ("top_rebar_factor", "bottom_rebar_factor", "stirrup_factor")
+    })
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -261,11 +271,18 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     output_dir = layout.root
     data_dir = layout.data
     registry_dir = Path(args.manifest_registry or data_dir / "manifests")
+    demand_factors = _fresh_demand_factors(args)
+    manifest_arguments = dict(vars(args))
+    if getattr(args, "export_rebar_workbook", False):
+        manifest_arguments.update(demand_factors)
+    else:
+        for name in demand_factors:
+            manifest_arguments.pop(name, None)
     manifest = RunManifest(
         output_dir=data_dir,
         registry_dir=registry_dir,
         config=config,
-        arguments=vars(args),
+        arguments=manifest_arguments,
     )
     try:
         tower_requested = any(
@@ -284,6 +301,8 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             error=f"{type(exc).__name__}: {exc}",
         )
         raise
+    if getattr(args, "export_rebar_workbook", False):
+        summary["rebar_demand_factors"] = demand_factors
     manifest_path = manifest.finalize(status="SUCCESS", summary=summary)
     summary["run_id"] = manifest.run_id
     summary["outputs"]["manifest"] = str(manifest_path)
@@ -304,6 +323,7 @@ def _run_impl(
     progress: Callable[[int, str], None] | None = None,
 ) -> dict[str, Any]:
     validate_tower_options(args)
+    demand_factors = _fresh_demand_factors(args)
     detailing_policy_id = (
         getattr(args, "detailing_policy", None) or config.design.detailing_policy
     )
@@ -342,7 +362,9 @@ def _run_impl(
 
         if phase_progress is not None:
             phase_progress(0, "读取 SQLite 快照")
-        return run_snapshot_workflow(args, config, output_dir, progress=phase_progress)
+        return run_snapshot_workflow(
+            args, config, output_dir, progress=phase_progress, demand_factors=demand_factors,
+        )
     if args.pid is None:
         raise ValueError("ETABS OAPI 工作流要求 --pid；离线工作流应提供 --snapshot-input。")
     if args.allow_partial_writeback and not args.writeback:
@@ -829,6 +851,7 @@ def _run_impl(
                         layout_dictionary_path=config.design.layout_dictionary_path,
                         candidate_lookup=config.design.candidate_lookup,
                         candidate_lookup_output_dir=data_dir,
+                        **demand_factors,
                     ),
                     detailing_policy_id=detailing_policy_id,
                     rebar_workers=config.design.rebar_workers,
@@ -1084,6 +1107,15 @@ def _runtime_self_test(args: argparse.Namespace) -> dict[str, Any]:
 
 def _replay_payload(args: argparse.Namespace) -> dict[str, Any]:
     """Redetail a frozen payload without ETABS attachment or model writeback."""
+    explicit_factor_options = tuple(
+        name for name in ("top_rebar_factor", "bottom_rebar_factor", "stirrup_factor")
+        if getattr(args, name, None) is not None
+    )
+    if explicit_factor_options:
+        flags = ", ".join(f"--{name.replace('_', '-')}" for name in explicit_factor_options)
+        raise ValueError(
+            f"{flags} cannot override recorded replay factors; use a fresh --snapshot-input or ETABS run"
+        )
     source = Path(args.replay_payload).resolve()
     if not source.is_file():
         raise FileNotFoundError(f"Replay payload not found: {source}")
@@ -1118,7 +1150,7 @@ def _replay_payload(args: argparse.Namespace) -> dict[str, Any]:
         selected_policy = requested_policy or config.design.detailing_policy
         engine = make_fresh_detailing_engine(
             selected_policy, layout_dictionary_path=layout_dictionary_path, candidate_lookup=replay_lookup,
-            candidate_lookup_output_dir=output_dir / "_data"
+            candidate_lookup_output_dir=output_dir / "_data",
         )
         result = redetail_payload(
             payload,
@@ -1330,6 +1362,12 @@ def _parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--candidate-lookup", choices=["auto", "off"], default=None,
                         help="Use the prepared R9 candidate lookup for drawing policy.")
+    parser.add_argument("--top-rebar-factor", type=float, default=None,
+                        help="Fresh-run multiplier for effective longitudinal top demand (default: 1.05).")
+    parser.add_argument("--bottom-rebar-factor", type=float, default=None,
+                        help="Fresh-run multiplier for effective longitudinal bottom demand (default: 1.15).")
+    parser.add_argument("--stirrup-factor", type=float, default=None,
+                        help="Fresh-run multiplier for the total Av/s + 2At/s demand (default: 1.10).")
     parser.add_argument(
         "--v3-coverage-schedule",
         action="store_true",
@@ -1419,7 +1457,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--dxf-text-height",
         type=int,
-        choices=(25, 50, 75, 100),
+        choices=DXF_TEXT_HEIGHTS_MM,
         default=50,
         help="梁结果和截面 DXF 的文字高度（mm）",
     )
