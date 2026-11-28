@@ -1528,7 +1528,7 @@ def test_drawing_payload_projects_top_demand_and_serializes_final_regions() -> N
     review = payload["review_rows"][0]
     final = payload["final_rows"][0]
     assert payload["metadata"]["detailing_policy_id"] == DRAWING_DETAILING_POLICY_ID
-    assert payload["metadata"]["middle_top_parent_fraction"] == [3 / 8, 5 / 8]
+    assert payload["metadata"]["middle_top_parent_fraction"] == [1 / 4, 3 / 4]
     assert payload["metadata"]["detailing_policy_exceptions"] == [
         "NET_SPACING_MAX_25_DB",
         "REMOVE_PH_OVER_8",
@@ -1539,11 +1539,11 @@ def test_drawing_payload_projects_top_demand_and_serializes_final_regions() -> N
     assert payload["metadata"]["detailing_policy_frozen_on"] == "20261024"
     assert payload["metadata"]["detailing_policy_rules_used_for_ranking"] is False
     assert raw["actual_frame_type"] == "Sway Ordinary"
-    assert raw["middle_top_total_mm2"] == 1100.0
+    assert raw["middle_top_total_mm2"] == 2500.0
     assert raw["middle_as_min_top_mm2"] == 700.0
-    assert raw["middle_top_demand_mm2"] == 1100.0
-    assert raw["middle_top_flex_mm2"] == 900.0
-    assert review["t1_required_mm2"] == 1100.0
+    assert raw["middle_top_demand_mm2"] == 2500.0
+    assert raw["middle_top_flex_mm2"] == 2300.0
+    assert review["t1_required_mm2"] == 2500.0
     assert raw["region_stirrups"]["middle"].keys() == {"diameter_mm", "spacing_mm", "legs"}
     assert final["region_stirrups"]["middle"] == raw["region_stirrups"]["middle"]
     assert "detailing_policy_audit_json" in raw

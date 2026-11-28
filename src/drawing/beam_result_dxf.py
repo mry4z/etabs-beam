@@ -18,6 +18,7 @@ from src.design.region_results import (
     LEGACY_DETAILING_POLICY_ID,
     SUPPORTED_DETAILING_POLICY_IDS,
     V3_DETAILING_POLICY_ID,
+    _control_values,
     build_region_controls,
     group_design_stations,
 )
@@ -116,6 +117,8 @@ def export_beam_result_and_section_dxfs(
     column_outlines: Iterable[ColumnOutline] = (),
     detailing_policy_id: str | None = None,
     region_controls_by_row_id: Mapping[str, Mapping[str, Mapping[str, Any] | None] | None] | None = None,
+    endpoint_only_span_ids: frozenset[str] = frozenset(),
+    full_span_middle_fallback_ids: frozenset[str] = frozenset(),
 ) -> BeamDxfExport:
     """Write calculation-result and section-only DXFs for every story."""
 
@@ -259,6 +262,8 @@ def export_beam_result_and_section_dxfs(
                         parent_length_mm=record.geometry.length, segment_start_mm=segment.start,
                         parent_end_depths_mm=parent_end_depths,
                         swap_ends=direction.swaps_ends is True,
+                        endpoint_only=base_span_id in endpoint_only_span_ids,
+                        full_span_middle_fallback=base_span_id in full_span_middle_fallback_ids,
                     )
                 if result_error is None and direction.swaps_ends is None:
                     result_error = ("PARENT_LABEL_DIRECTION_UNKNOWN", "无法从父跨平面路径确定标注方向。")
@@ -748,6 +753,8 @@ def _result_labels(
     segment_start_mm: float = 0.0,
     parent_end_depths_mm: tuple[float, float] | None = None,
     swap_ends: bool = False,
+    endpoint_only: bool = False,
+    full_span_middle_fallback: bool = False,
 ) -> tuple[tuple[str, str, str, str], tuple[str, str] | None]:
     design = record.design
     if _is_excluded_no_design(design):
@@ -796,8 +803,19 @@ def _result_labels(
         ),
     )
     if detailing_policy_id == V3_DETAILING_POLICY_ID:
+        if endpoint_only:
+            stations = sorted(design.stations, key=lambda station: station.location)
+            if (len(stations) != 2 or abs(stations[0].location) > 1e-6
+                    or abs(stations[-1].location - length) > 1e-6):
+                return ("", "", "", ""), (
+                    "ENDPOINT_STATIONS_UNCONFIRMED", "两端输出需要恰好两个有效端部测站。",
+                )
+        if full_span_middle_fallback and controls and not controls["middle"]["source_station_count"]:
+            envelope = _control_values(design.stations)
+            for field in ("bottom_total_mm2", "av_over_s", "at_over_s", "al_mm2"):
+                controls["middle"][field] = envelope[field]
         return _result_labels_from_region_controls(
-            controls, record.geometry.length, depth_mm, swap_ends=swap_ends
+            controls, record.geometry.length, depth_mm, swap_ends=swap_ends, endpoint_only=endpoint_only
         )
     groups = group_design_stations(design, record.geometry.length, depth_mm,
         parent_length_mm=parent_length_mm, segment_start_mm=segment_start_mm,
@@ -816,7 +834,7 @@ def _result_labels(
         if controls["middle"].get("middle_top_window_station_count") == 0:
             return ("", "", "", ""), (
                 "DRAWING_MIDDLE_QUARTER_NO_STATIONS",
-                "中央四分之一顶筋需求窗口没有原始设计站点。",
+                "跨中上筋取值窗口没有原始设计测站。",
             )
 
     top = tuple(
@@ -858,6 +876,7 @@ def _result_labels_from_region_controls(
     depth_mm: float | None,
     *,
     swap_ends: bool = False,
+    endpoint_only: bool = False,
 ) -> tuple[tuple[str, str, str, str], tuple[str, str] | None]:
     """Render labels only from an explicitly supplied frozen row control view."""
 
@@ -887,8 +906,8 @@ def _result_labels_from_region_controls(
             "DRAWING_MIDDLE_TOP_DEMAND_INVALID",
             str(controls["middle"]["middle_top_window_invalid_reason"]),
         )
-    if controls["middle"].get("middle_top_window_station_count") == 0:
-        return error_labels, ("DRAWING_MIDDLE_QUARTER_NO_STATIONS", "中央顶筋需求窗口没有原始设计站点。")
+    if not endpoint_only and controls["middle"].get("middle_top_window_station_count") == 0:
+        return error_labels, ("DRAWING_MIDDLE_QUARTER_NO_STATIONS", "跨中上筋取值窗口没有原始设计测站。")
 
     def number(region: str, field: str) -> float | None:
         try:
@@ -901,31 +920,33 @@ def _result_labels_from_region_controls(
 
     top_values: list[float] = []
     bottom_values: list[float] = []
-    for region, field in (("left", "top_total_mm2"), ("middle", "top_demand_mm2"), ("right", "top_total_mm2")):
+    regions = ("left", "right") if endpoint_only else ("left", "middle", "right")
+    for region in regions:
+        field = "top_demand_mm2" if region == "middle" else "top_total_mm2"
         value = number(region, field)
         if value is None:
             return error_labels, ("FROZEN_CONTROL_UNKNOWN", f"{region}.{field} 冻结需求未知。")
         top_values.append(value / 100.0)
-    for region in ("left", "middle", "right"):
+    for region in regions:
         value = number(region, "bottom_total_mm2")
         if value is None:
             return error_labels, ("FROZEN_CONTROL_UNKNOWN", f"{region}.bottom_total_mm2 冻结需求未知。")
         bottom_values.append(value / 100.0)
 
     transverse: dict[str, float] = {}
-    for region in ("left", "middle", "right"):
+    for region in regions:
         av = number(region, "av_over_s")
         at = number(region, "at_over_s")
         if av is None or at is None:
             return error_labels, ("FROZEN_CONTROL_UNKNOWN", f"{region} 区 Av/At 冻结需求未知。")
         transverse[region] = av + 2.0 * at
-    al_values = [number(region, "al_mm2") for region in ("left", "middle", "right")]
-    at_values = [number(region, "at_over_s") for region in ("left", "middle", "right")]
+    al_values = [number(region, "al_mm2") for region in regions]
+    at_values = [number(region, "at_over_s") for region in regions]
     if any(value is None for value in (*al_values, *at_values)):
         return error_labels, ("FROZEN_CONTROL_UNKNOWN", "冻结扭转需求未知。")
 
     asv = max(transverse["left"], transverse["right"]) * 10.0
-    asv0 = transverse["middle"] * 10.0 if length > 4.0 * float(depth_mm) else 0.0
+    asv0 = transverse["middle"] * 10.0 if not endpoint_only and length > 4.0 * float(depth_mm) else 0.0
     ast = max(value for value in al_values if value is not None) / 100.0
     ast1 = max(value for value in at_values if value is not None) * 10.0
     if swap_ends:

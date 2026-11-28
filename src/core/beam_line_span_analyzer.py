@@ -10,6 +10,8 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from itertools import combinations
+from math import atan2, degrees
 from typing import Iterable, Mapping
 
 from src.core.beam_merger import BeamMerger
@@ -20,6 +22,8 @@ from src.core.geometry_extractor import (
 )
 from src.design.provider import BeamDesignResult, DesignResultStatus
 from src.utils.geometry import Point3D, distance, plan_angle_deg
+
+_POLYLINE_ARC_MAX_TURN_DEG = 60.0
 
 
 @dataclass(frozen=True)
@@ -75,6 +79,7 @@ class BeamSpan:
     path_points: tuple[Point3D, ...]
     is_curved: bool
     is_cantilever: bool
+    is_semi_moment_frame: bool = False
 
     @property
     def beam_line_id(self) -> str:
@@ -116,6 +121,7 @@ class _UnnumberedLine:
     path_parts: tuple[tuple[Point3D, ...], ...] = ()
     start_point_name: str = ""
     end_point_name: str = ""
+    semi_moment_spans: frozenset[frozenset[str]] = frozenset()
 
 
 def analyze_beam_lines(
@@ -191,26 +197,35 @@ def _analyze_story(
         column_support_coordinates,
     )
     designs = {beam.name: BeamDesignResult(beam.name, status=DesignResultStatus.SKIPPED) for beam in beams}
-    merge_result = BeamMerger(angle_limit_deg=settings.merge_angle_deg).merge(beams, designs)
+    arcs, cantilever_connections, arc_diagnostics = _column_supported_polyline_arcs(beams, column_points, settings)
+    arc_sources = {name for arc in arcs for name in arc.source_names}
+    merge_result = BeamMerger(angle_limit_deg=settings.merge_angle_deg).merge(
+        [beam for beam in beams if beam.name not in arc_sources], designs
+    )
     candidates, stitch_records, stitch_diagnostics = _stitch_candidates(merge_result.beams, settings)
+    candidates.extend(arcs)
     records = [
         f"{record.severity}/{record.category}: {record.message} [{record.beam_names}]"
         for record in merge_result.records
     ]
     records.extend(stitch_records)
+    records.extend(item.as_record() for item in arc_diagnostics)
     source_by_name = {beam.name: beam for beam in beams}
     seed_primary_indices = {
         index
         for index, candidate in enumerate(candidates)
         if _candidate_is_primary(candidate, source_by_name, column_point_names, column_points, settings)
     }
-    anchor_primary_indices = {
-        index
-        for index in seed_primary_indices
-        if _candidate_column_count(candidates[index], column_points, settings) >= 2
-    }
-    if not anchor_primary_indices:
-        anchor_primary_indices = set(seed_primary_indices)
+    anchored_paths = []
+    for index in sorted(seed_primary_indices):
+        candidate = candidates[index]
+        path = candidate.path_points or (candidate.start, candidate.end)
+        positions = [position for point in column_points
+                     if (position := _path_position(path, point, settings.coordinate_tolerance_mm)) is not None]
+        if positions and max(positions) - min(positions) > settings.coordinate_tolerance_mm:
+            start, stop = min(positions), max(positions)
+            anchored_paths.append(_subpath(path, start, stop, _point_at_distance(path, start), _point_at_distance(path, stop)))
+    anchored_index = _build_segment_index(tuple(anchored_paths), settings.intersection_grid_mm)
     # Every column-connected candidate is a potential main-beam support for a
     # neighboring path.  Do not restrict this index to multi-column anchors:
     # a long candidate itself may need to change from PB to SB at an interior
@@ -223,11 +238,12 @@ def _analyze_story(
     final_lines = _split_candidates_by_role(
         candidates,
         seed_primary_indices,
-        anchor_primary_indices,
+        anchored_index,
         column_points,
         primary_index,
         source_by_name,
         settings,
+        cantilever_connections,
     )
     # A one-column candidate can contribute a PB portion before it changes to
     # SB. That PB portion is itself a valid support for other secondary beams.
@@ -272,11 +288,12 @@ def _analyze_story(
         final_lines = _split_candidates_by_role(
             candidates,
             seed_primary_indices,
-            anchor_primary_indices,
+            anchored_index,
             column_points,
             expanded_index,
             source_by_name,
             settings,
+            cantilever_connections,
             seed_intersection_index=primary_index,
         )
     else:
@@ -307,11 +324,157 @@ def _analyze_story(
         rigid_stitched_lines,
         records,
         [
+            *arc_diagnostics,
             *stitch_diagnostics,
             *refinement_diagnostics,
             *support_diagnostics,
             *rigid_stitch_diagnostics,
         ],
+    )
+
+
+def _column_supported_polyline_arcs(
+    beams: list[BeamGeometry], column_points: tuple[Point3D, ...], settings: BeamLineSpanSettings,
+) -> tuple[list[BeamGeometry], dict[str, tuple[str, Point3D]], list[TopologyDiagnostic]]:
+    """Find an arc between columns or from a column to a cantilever tip."""
+    joints: dict[tuple[str, str], list[tuple[int, int]]] = {}
+    straight_segments: set[int] = set()
+    for index, beam in enumerate(beams):
+        section = beam.section.strip().casefold()
+        if not section:
+            continue
+        if len(beam.path_points) <= 2 and beam.source_names in ((), (beam.name,)):
+            straight_segments.add(index)
+        for end, point_name in enumerate((beam.point_i, beam.point_j)):
+            if point_name:
+                joints.setdefault((section, point_name), []).append((index, end))
+
+    tolerance = settings.coordinate_tolerance_mm
+    supported_ends = {
+        (index, end)
+        for index in straight_segments
+        for end in (0, 1)
+        if any(distance(_candidate_endpoint(beams[index], end), column) <= tolerance for column in column_points)
+    }
+    cantilevers_by_tip: dict[str, list[BeamGeometry]] = {}
+    for index in straight_segments:
+        at_start, at_end = (index, 0) in supported_ends, (index, 1) in supported_ends
+        if at_start != at_end:
+            beam = beams[index]
+            tip = beam.point_j if at_start else beam.point_i
+            cantilevers_by_tip.setdefault(tip, []).append(beam)
+    rooted_index = _build_segment_index(
+        tuple((beams[index].start, beams[index].end) for index in sorted({index for index, _ in supported_ends})),
+        settings.intersection_grid_mm,
+    )
+    links: dict[tuple[int, int], tuple[int, int]] = {}
+    for incident in joints.values():
+        if len(incident) < 2 or any(end in supported_ends for end in incident):
+            continue
+        alternatives: dict[tuple[int, int], list[tuple[int, int]]] = {}
+        for left, right in combinations(incident, 2):
+            if left[0] == right[0]:
+                continue
+            left_start, left_next = _candidate_tangent(beams[left[0]], left[1])
+            right_start, right_next = _candidate_tangent(beams[right[0]], right[1])
+            if distance(left_start, right_start) > tolerance:
+                continue
+            ax, ay = left_next[0] - left_start[0], left_next[1] - left_start[1]
+            bx, by = right_next[0] - right_start[0], right_next[1] - right_start[1]
+            if (ax, ay) == (0.0, 0.0) or (bx, by) == (0.0, 0.0):
+                continue
+            # Both tangents face out of the joint. Reverse one to measure travel through it.
+            turn = degrees(atan2(abs(ax * by - ay * bx), -(ax * bx + ay * by)))
+            if turn <= _POLYLINE_ARC_MAX_TURN_DEG:
+                alternatives.setdefault(left, []).append(right)
+                alternatives.setdefault(right, []).append(left)
+        for left, options in alternatives.items():
+            if len(options) == 1 and len(alternatives[options[0]]) == 1:
+                right = options[0]
+                if left[0] in straight_segments and right[0] in straight_segments:
+                    links[left] = right
+
+    arcs: list[BeamGeometry] = []
+    cantilever_connections: dict[str, tuple[str, Point3D]] = {}
+    diagnostics: list[TopologyDiagnostic] = []
+    visited: set[int] = set()
+    for index, _ in sorted(links):
+        if index in visited:
+            continue
+        component = _candidate_component(index, links)
+        visited.update(component)
+        if len(component) < 3:
+            continue
+        ends = [(member, end) for member in component for end in (0, 1) if (member, end) not in links]
+        if len(ends) != 2:
+            continue
+        unsupported = [end for end in ends if end not in supported_ends]
+        cantilever = None
+        if unsupported:
+            if len(unsupported) != 1:
+                continue
+            member, end = unsupported[0]
+            beam = beams[member]
+            tip_name = beam.point_i if end == 0 else beam.point_j
+            tip = _candidate_endpoint(beam, end)
+            options = cantilevers_by_tip.get(tip_name, ())
+            if len(options) != 1 or options[0].name in {beams[i].name for i in component}:
+                continue
+            cantilever = options[0]
+            support_path = (cantilever.start, cantilever.end)
+            if min(distance(tip, end) for end in support_path) > tolerance:
+                continue
+            other_supports = (*column_points, *_path_intersections(
+                support_path, rooted_index, settings, {_segment_key(*support_path)},
+            ))
+            if any(
+                min(distance(point, end) for end in support_path) > tolerance
+                and _path_position(support_path, point, tolerance) is not None
+                for point in other_supports
+            ):
+                continue
+        ordered = _order_candidate_component(component, links)
+        if ordered is None:
+            continue
+        start, stop = (_candidate_endpoint(beams[member], end) for member, end in ends)
+        if _oriented_path((start, stop))[0] != start:
+            ordered = [(member, not reverse) for member, reverse in reversed(ordered)]
+        arc = _stitch_geometry([beams[member] for member, _ in ordered], [reverse for _, reverse in ordered])
+        path = arc.path_points
+        if max(p[2] for p in path) - min(p[2] for p in path) > settings.intersection_z_tolerance_mm:
+            continue
+        if any(
+            _path_position(path, column, tolerance) is not None
+            for column in column_points
+            if min(distance(column, path[0]), distance(column, path[-1])) > tolerance
+        ):
+            continue
+        vectors = [(b[0] - a[0], b[1] - a[1]) for a, b in zip(path, path[1:])]
+        if any(vector == (0.0, 0.0) for vector in vectors) or not _is_curved(path, settings):
+            continue
+        turns = [
+            degrees(atan2(ax * by - ay * bx, ax * bx + ay * by))
+            for (ax, ay), (bx, by) in zip(vectors, vectors[1:])
+        ]
+        maximum = max(map(abs, turns))
+        same_turn = min(turns) >= -settings.through_support_angle_deg or max(turns) <= settings.through_support_angle_deg
+        if not same_turn or not settings.merge_angle_deg < maximum <= _POLYLINE_ARC_MAX_TURN_DEG:
+            continue
+        arcs.append(arc)
+        if cantilever is not None:
+            cantilever_connections[arc.name] = (cantilever.name, tip)
+        diagnostics.append(TopologyDiagnostic(
+            "COLUMN_SUPPORTED_POLYLINE_ARC", "INFO", arc.story, arc.source_names,
+            f"同截面折线链{'一端接柱、一端接悬挑主梁 ' + cantilever.name if cantilever else '两端由柱支承'}，"
+            f"最大相邻转角 {maximum:.2f}°，合为一个 PB 跨。",
+        ))
+    # A member consumed by an arc cannot independently provide cantilever support.
+    arc_sources = {name for arc in arcs for name in arc.source_names}
+    invalid = {name for name, (member, _) in cantilever_connections.items() if member in arc_sources}
+    return (
+        [arc for arc in arcs if arc.name not in invalid],
+        {name: connection for name, connection in cantilever_connections.items() if name not in invalid},
+        [d for arc, d in zip(arcs, diagnostics) if arc.name not in invalid],
     )
 
 
@@ -555,24 +718,32 @@ def _stitch_geometry(candidates: list[BeamGeometry], reverses: list[bool]) -> Be
 def _split_candidates_by_role(
     candidates: list[BeamGeometry],
     seed_primary_indices: set[int],
-    anchor_primary_indices: set[int],
+    anchored_index: dict[tuple[int, int], tuple[tuple[Point3D, Point3D], ...]],
     column_points: tuple[Point3D, ...],
     primary_index: dict[tuple[int, int], tuple[tuple[Point3D, Point3D], ...]],
     source_by_name: dict[str, BeamGeometry],
     settings: BeamLineSpanSettings,
+    cantilever_connections: Mapping[str, tuple[str, Point3D]],
     seed_intersection_index: dict[tuple[int, int], tuple[tuple[Point3D, Point3D], ...]] | None = None,
 ) -> list[_UnnumberedLine]:
     """Split continuous paths and classify each support interval as PB or SB.
 
-    A candidate that reaches a column is only primary from that column to the
-    first main-beam intersection. Once it passes a primary intersection, any
-    following interval without a column is a secondary-beam interval. This is
-    required for real models where one geometrically continuous line contains
-    both a column-connected main-beam segment and a beam-supported segment.
+    A candidate that reaches a column remains primary up to a supporting
+    primary beam. On each side a column-to-column portion of a crossing beam
+    takes precedence over a crossing with a one-column extension.
     """
     lines: list[_UnnumberedLine] = []
+    cantilever_tips_by_source = dict(cantilever_connections.values())
     for candidate_index, candidate in enumerate(candidates):
         path = _oriented_path(candidate.path_points or (candidate.start, candidate.end))
+        if candidate.name in cantilever_connections:
+            lines.append(_UnnumberedLine(
+                candidate.story, "PB", candidate.section, candidate.source_names,
+                (candidate.source_names,), path, (path,), (path[0], path[-1]), True,
+                (path,), candidate.point_i, candidate.point_j,
+                semi_moment_spans=frozenset({frozenset(candidate.source_names)}),
+            ))
+            continue
         self_segments = {_segment_key(left, right) for left, right in zip(path, path[1:])}
         # Intersections are needed for seeded primary paths as well: a path can
         # have a column-supported core and continue past the first main-beam
@@ -594,6 +765,9 @@ def _split_candidates_by_role(
                 self_segments,
             )
         is_seed_primary = candidate_index in seed_primary_indices
+        anchored_intersections = (
+            _path_intersections(path, anchored_index, settings, self_segments) if is_seed_primary else ()
+        )
         # A primary Beam Line is divided into structural spans by columns.  A
         # crossing with another beam is only a role boundary when the path is
         # outside its column-supported core (for example a one-column
@@ -628,6 +802,7 @@ def _split_candidates_by_role(
                 *column_points,
                 *role_boundary_intersections,
                 *support_boundary_intersections,
+                *anchored_intersections,
             )
         else:
             marker_points = (*column_points, *support_intersections)
@@ -641,6 +816,7 @@ def _split_candidates_by_role(
             is_seed_primary,
             column_points,
             role_intersections,
+            anchored_intersections,
             settings,
         )
         grouped = _group_parts_by_role(parts, roles, settings)
@@ -667,6 +843,13 @@ def _split_candidates_by_role(
             span_sources = all_span_sources[source_offset : source_offset + len(span_paths)]
             source_offset += len(span_paths)
             support_points = (*column_points, *support_intersections) if beam_type == "PB" else support_intersections
+            if beam_type == "PB":
+                cantilever_tips = [cantilever_tips_by_source[name]
+                                   for group in span_sources for name in group if name in cantilever_tips_by_source]
+                if cantilever_tips:
+                    support_points = tuple(p for p in support_points if all(
+                        distance(p, tip) > settings.coordinate_tolerance_mm for tip in cantilever_tips
+                    ))
             lines.append(
                 _UnnumberedLine(
                     candidate.story,
@@ -736,14 +919,15 @@ def _classify_part_roles(
     is_seed_primary: bool,
     column_points: tuple[Point3D, ...],
     intersections: tuple[Point3D, ...],
+    anchored_intersections: tuple[Point3D, ...],
     settings: BeamLineSpanSettings,
 ) -> list[str]:
     """Classify elementary path intervals without using source-object boundaries.
 
     For a primary candidate, the interval between its first and last column
-    supports is the PB core.  On either side, the nearest primary-beam
-    intersection is the role boundary: the interval from the extreme column to
-    that intersection remains PB, while anything farther out is SB.  This
+    supports is the PB core. On either side the nearest crossing within the
+    column-to-column portion of another PB bounds the primary extension. The
+    nearest primary-beam intersection is used when no such crossing exists. This
     captures a one-column main-beam extension and the GF-PB17 pattern where a
     long object path contains both a column-supported PB portion and a
     beam-supported SB portion.
@@ -764,8 +948,16 @@ def _classify_part_roles(
         for point in intersections
         if (position := _path_position(path, point, settings.coordinate_tolerance_mm)) is not None
     ]
-    left_intersections = [position for position in intersection_positions if position < min_column]
-    right_intersections = [position for position in intersection_positions if position > max_column]
+    anchored_positions = [
+        position for point in anchored_intersections
+        if (position := _path_position(path, point, settings.coordinate_tolerance_mm)) is not None
+    ]
+    left_intersections = [position for position in anchored_positions if position < min_column] or [
+        position for position in intersection_positions if position < min_column
+    ]
+    right_intersections = [position for position in anchored_positions if position > max_column] or [
+        position for position in intersection_positions if position > max_column
+    ]
     left_boundary = max(left_intersections) if left_intersections else None
     right_boundary = min(right_intersections) if right_intersections else None
 
@@ -1277,6 +1469,7 @@ def _merge_rigid_linked_lines(
         path_parts=tuple(path_parts),
         start_point_name=(first_line.end_point_name if first_reverse else first_line.start_point_name),
         end_point_name=(last_line.start_point_name if last_reverse else last_line.end_point_name),
+        semi_moment_spans=frozenset(group for index, _ in ordered for group in lines[index].semi_moment_spans),
     )
 
 
@@ -1322,16 +1515,18 @@ def _number_lines(
                 )
                 numbered.append(beam_line)
                 for span_index, path in enumerate(line.span_paths, start=1):
+                    sources = line.span_source_objects[span_index - 1]
                     spans.append(
                         BeamSpan(
                             story,
                             beam_type,
                             line_number,
                             span_index,
-                            line.span_source_objects[span_index - 1],
+                            sources,
                             path,
                             line.is_curved,
                             _is_cantilever(path, line.support_points, settings),
+                            is_semi_moment_frame=frozenset(sources) in line.semi_moment_spans,
                         )
                     )
     return numbered, spans

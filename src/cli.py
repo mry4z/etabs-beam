@@ -44,6 +44,7 @@ from src.core.section_review import (
 from src.core.topology_audit import build_requires_split_records, write_requires_split_audit
 from src.core.tower_assignment import compact_tower_assignment_summary
 from src.drawing.beam_result_dxf import export_beam_result_and_section_dxfs
+from src.drawing.calculation_span_overrides import calculation_topology
 from src.drawing.dxf_export import export_requires_split_dxf, export_structural_spans_csv, export_structural_spans_dxf
 from src.design.etabs_result import EtabsResultProvider
 from src.design.detailing import make_fresh_detailing_engine
@@ -306,6 +307,13 @@ def _run_impl(
     detailing_policy_id = (
         getattr(args, "detailing_policy", None) or config.design.detailing_policy
     )
+    calculation_overrides_path = getattr(args, "calculation_span_overrides", None)
+    calculation_overrides = None
+    if calculation_overrides_path is not None:
+        if (args.snapshot_input is not None or args.writeback or not args.expected_model
+                or not args.export_beam_result_dxf or detailing_policy_id != DRAWING_V3_POLICY_ID):
+            raise ValueError("Calculation span overrides require a read-only ETABS V3 DXF export and --expected-model.")
+        calculation_overrides = json.loads(calculation_overrides_path.read_text(encoding="utf-8-sig"))
     if getattr(args, "v3_coverage_schedule", False):
         if args.snapshot_input is None:
             raise ValueError("--v3-coverage-schedule requires --snapshot-input")
@@ -736,13 +744,33 @@ def _run_impl(
             if phase_progress is not None:
                 phase_progress(75, f"Span schedule 完成（{len(span_schedule.records)} 跨）")
             if getattr(args, "export_beam_result_dxf", False):
+                calculation_schedule = span_schedule
+                endpoint_ids = full_span_ids = frozenset()
+                if calculation_overrides is not None:
+                    expected_sources = calculation_overrides["expected_sources"]
+                    endpoint_ids = frozenset(calculation_overrides["endpoint_only"])
+                    full_span_ids = frozenset(calculation_overrides["full_span_if_middle_empty"])
+                    if (endpoint_ids | full_span_ids).difference(expected_sources):
+                        raise ValueError("Calculation override IDs require expected source objects.")
+                    calculation_schedule = build_span_schedule(
+                        calculation_topology(export_structural, {beam.name: beam for beam in export_beams},
+                                             calculation_overrides["merge"], expected_sources,
+                                             config.geometry.coordinate_tolerance_mm),
+                        export_beams,
+                        designs,
+                        config.geometry.coordinate_tolerance_mm,
+                        detailing_policy_id=detailing_policy_id,
+                        valid_station_domain=True,
+                    )
                 beam_dxf_export = export_beam_result_and_section_dxfs(
-                    span_schedule,
+                    calculation_schedule,
                     export_beams,
                     export_source.section_info,
                     output_dir,
                     text_height=float(getattr(args, "dxf_text_height", 50)),
                     column_outlines=export_column_outlines,
+                    endpoint_only_span_ids=endpoint_ids,
+                    full_span_middle_fallback_ids=full_span_ids,
                 )
                 if phase_progress is not None:
                     phase_progress(82, "梁计算结果/截面 DXF 导出完成")
@@ -1282,6 +1310,7 @@ def _parser() -> argparse.ArgumentParser:
         help="工作副本对应的未修改源 EDB；用于 manifest 源/副本哈希",
     )
     parser.add_argument("--config", type=Path, help="配置文件路径")
+    parser.add_argument("--calculation-span-overrides", type=Path, help="本模型确认的计算书合跨及测站取值规则 JSON")
     parser.add_argument(
         "--detailing-policy",
         choices=sorted(SUPPORTED_DETAILING_POLICY_IDS),

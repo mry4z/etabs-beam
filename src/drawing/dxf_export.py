@@ -549,7 +549,7 @@ def export_structural_spans_csv(
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", newline="", encoding="utf-8-sig") as stream:
         writer = csv.writer(stream)
-        writer.writerow(["梁编号", "楼层", "主次梁", "弧形", "悬挑", "源对象", "路径点坐标"])
+        writer.writerow(["梁编号", "楼层", "主次梁", "弧形", "悬挑", "源对象", "路径点坐标", "支承分类"])
         for span in spans:
             coordinates = ";".join(f"{p[0]:.3f},{p[1]:.3f},{p[2]:.3f}" for p in span.path_points)
             label = span_id_resolver(span) if span_id_resolver else canonical_span_id(
@@ -572,6 +572,7 @@ def export_structural_spans_csv(
                     "是" if span.is_cantilever else "否",
                     "+".join(source_names),
                     coordinates,
+                    "半框梁" if span.is_semi_moment_frame else "",
                 ]
             )
     return path

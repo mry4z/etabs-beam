@@ -49,6 +49,7 @@ from src.design.region_results import (
     DRAWING_DETAILING_POLICY_ID,
     DRAWING_V3_PARTIAL_EVIDENCE_RESEARCH_MODE,
     LEGACY_DETAILING_POLICY_ID,
+    MIDDLE_TOP_PARENT_FRACTIONS,
     SUPPORTED_DETAILING_POLICY_IDS,
     build_region_controls as _region_controls,
 )
@@ -1145,7 +1146,7 @@ def _record_detailing_policy_metadata(metadata: dict[str, Any], engine: BeamDeta
                 "PRESERVE_ALL" if detailing_policy_id == DRAWING_V3_POLICY_ID
                 and revision_id == DRAWING_V3_REVISION_ID else None
             ),
-            "middle_top_parent_fraction": [3.0 / 8.0, 5.0 / 8.0] if new_demand_view else None,
+            "middle_top_parent_fraction": list(MIDDLE_TOP_PARENT_FRACTIONS) if new_demand_view else None,
             "middle_top_window_inclusive": True if new_demand_view else None,
             "demand_station_duplicate_policy": (
                 "PRESERVE_ALL" if new_demand_view else "DEDUPLICATE_WITHIN_TOLERANCE"

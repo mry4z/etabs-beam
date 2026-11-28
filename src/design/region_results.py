@@ -13,6 +13,7 @@ DRAWING_DETAILING_POLICY_ID = "drawing_20260924_v1"
 V3_DETAILING_POLICY_ID = DRAWING_V3_POLICY_ID
 V3_DETAILING_POLICY_REVISION_ID = DRAWING_V3_REVISION_ID
 DRAWING_V3_PARTIAL_EVIDENCE_RESEARCH_MODE = "PARTIAL_REGION_EVIDENCE_RESEARCH_ONLY"
+MIDDLE_TOP_PARENT_FRACTIONS = (0.25, 0.75)
 SUPPORTED_DETAILING_POLICY_IDS = frozenset(
     {LEGACY_DETAILING_POLICY_ID, DRAWING_DETAILING_POLICY_ID, V3_DETAILING_POLICY_ID}
 )
@@ -95,7 +96,7 @@ def build_region_controls(
     """Build the workbook-compatible control envelope for each span region.
 
     The drawing policy projects only the upper-middle top demand from the
-    inclusive central quarter of its parent span.  Stations remain local to
+    inclusive middle half of its parent span.  Stations remain local to
     this record's actual span/subsegment, so the parent offset is supplied
     separately when a structural span has been split into object parts.
     """
@@ -123,7 +124,7 @@ def build_region_controls(
         if local_middle_not_applicable:
             # The local 2h middle zone has zero geometric width. Its controls use
             # the same explicit full-range envelope as a nonintersecting parent
-            # region; the central-quarter top projection below remains separate.
+            # region; the middle-top projection below remains separate.
             groups["middle"] = tuple(design.stations)
     controls = {
         name: (_unknown_control_values() if is_partial_research and not stations else _control_values(stations))
@@ -187,8 +188,9 @@ def _project_upper_middle_top(
     *,
     retain_field_evidence: bool = False,
 ) -> None:
-    lower = parent_length_mm * 3.0 / 8.0
-    upper = parent_length_mm * 5.0 / 8.0
+    lower_fraction, upper_fraction = MIDDLE_TOP_PARENT_FRACTIONS
+    lower = parent_length_mm * lower_fraction
+    upper = parent_length_mm * upper_fraction
     segment_end = segment_start_mm + segment_length_mm
     window_start = max(lower, segment_start_mm)
     window_end = min(upper, segment_end)

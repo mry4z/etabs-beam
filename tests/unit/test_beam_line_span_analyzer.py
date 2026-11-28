@@ -8,13 +8,80 @@ from src.core.beam_line_span_analyzer import (
     _support_path_signature,
     analyze_beam_lines,
 )
-from src.core.geometry_extractor import BeamGeometry, RigidLinkGeometry
+from src.core.geometry_extractor import BeamGeometry, RigidLinkGeometry, expand_rigid_support_points
 from src.drawing.dxf_export import _midpoint, export_structural_spans_csv, export_structural_spans_dxf
 from src.excel_span_adapter import build_span_schedule
 
 
 def _beam(name, pi, pj, start, end, section="B"):
     return BeamGeometry(name, name, "F2", pi, pj, start, end, section, 600)
+
+
+def test_column_supported_arc_follows_five_segments_past_secondary_beam_joints() -> None:
+    names = ("3227", "3277", "3342", "3278", "3279")
+    points = ((70200., 7700., 19350.), (73079., 12686.6, 19350.), (73098.4, 13350., 19350.),
+              (73125.9, 14286.7, 19350.), (72298.6, 15657.2, 19350.), (70200., 16400., 19350.))
+    segments = [_beam(name, str(i), str(i + 1), points[i], points[i + 1]) for i, name in enumerate(names)]
+    segments[3] = _beam("3278", "4", "3", points[4], points[3])
+    secondary = _beam("3343", "2", "X", points[2], (70200., 13350., 19350.))
+    same_section_branch = _beam("ambiguous", "2", "Y", points[2], (74100., 13900., 19350.))
+
+    result = analyze_beam_lines([secondary, *reversed(segments)], {"0", "5"})
+    (span,) = [span for span in result.spans if set(span.source_objects) & set(names)]
+    assert span.source_objects == names
+    assert span.path_points == points
+    assert span.beam_type == "PB" and span.is_curved and not span.is_cantilever
+    (branch,) = [span for span in result.spans if "3343" in span.source_objects]
+    assert branch.source_objects == ("3343",) and branch.beam_type == "SB"
+
+    for beams, supports in ((segments, {"0"}), (segments, {"0", "2", "5"}),
+                            ([*segments, secondary, same_section_branch], {"0", "5"})):
+        blocked = analyze_beam_lines(beams, supports)
+        assert not any(set(span.source_objects) == set(names) for span in blocked.spans)
+
+    corner_points = ((0, 0, 0), (1000, 0, 0), (1000, 1000, 0), (0, 2000, 0))
+    corner = [_beam(str(i), str(i), str(i + 1), a, b)
+              for i, (a, b) in enumerate(zip(corner_points, corner_points[1:]))]
+    assert not any(len(span.source_objects) == 3 for span in analyze_beam_lines(corner, {"0", "3"}).spans)
+
+
+def test_column_supported_arc_accepts_rigid_transfer_at_one_end() -> None:
+    names = ("3290", "3291", "3292", "3293", "3224")
+    nodes = ("4026", "6903", "6904", "2823", "6832", "5076")
+    points = ((-8127.1, 56363.4, 19350.), (-9714.8, 56738.6, 19350.), (-10739.6, 57763.5, 19350.),
+              (-11114.7, 59163.5, 19350.), (-10739.5, 60563.6, 19350.), (-8660.9, 64163.4, 19350.))
+    beams = [_beam(name, nodes[i], nodes[i + 1], points[i], points[i + 1]) for i, name in enumerate(names)]
+    rigid = RigidLinkGeometry("1518", "F2", "5076", "4027", points[-1], (-8127.1, 64163.4, 19350.), "Rigid")
+    anchors = {"4026", "4027"}
+    supports = expand_rigid_support_points(anchors, [(rigid.point_i, rigid.point_j)])
+    result = analyze_beam_lines(beams, supports, column_anchor_names=anchors, rigid_links=(rigid,))
+
+    (span,) = result.spans
+    assert span.beam_type == "PB" and span.is_curved and not span.is_cantilever
+    assert span.source_objects == names and span.path_points == points
+    assert result.rigid_links == (rigid,)
+    without_transfer = analyze_beam_lines(beams, anchors)
+    assert not any(set(span.source_objects) == set(names) for span in without_transfer.spans)
+
+
+def test_column_supported_arc_can_end_at_cantilever_tip(tmp_path) -> None:
+    beams = [
+        _beam("A", "C1", "J1", (0, 0, 0), (3000, 0, 0)),
+        _beam("B", "J1", "J2", (3000, 0, 0), (4500, 1500, 0)),
+        _beam("C", "J2", "TIP", (4500, 1500, 0), (4500, 4500, 0)),
+        _beam("CANTILEVER", "C2", "TIP", (6500, 4500, 0), (4500, 4500, 0), "SUPPORT"),
+    ]
+    result = analyze_beam_lines(beams, {"C1", "C2"})
+    (arc,) = [span for span in result.spans if "A" in span.source_objects]
+    (support,) = [span for span in result.spans if "CANTILEVER" in span.source_objects]
+    assert arc.source_objects == ("A", "B", "C") and arc.beam_type == "PB"
+    assert arc.is_curved and not arc.is_cantilever and arc.j_point == support.i_point
+    assert arc.is_semi_moment_frame
+    assert support.beam_type == "PB" and support.is_cantilever and not support.is_semi_moment_frame
+    exported = export_structural_spans_csv(result.spans, tmp_path / "spans.csv")
+    assert ",半框梁" in exported.read_text(encoding="utf-8-sig")
+    unanchored = analyze_beam_lines(beams, {"C1"})
+    assert not any(span.source_objects == arc.source_objects for span in unanchored.spans)
 
 
 def test_rigid_gap_joins_pb_line_without_adding_rigid_length_or_source(tmp_path) -> None:
@@ -264,6 +331,22 @@ def test_multi_column_line_still_changes_to_secondary_before_first_main_beam_int
 
 def test_dxf_midpoint_uses_path_length_not_middle_vertex() -> None:
     assert _midpoint(((0, 0, 0), (1, 0, 0), (1, 9, 0))) == (1, 4.0, 0.0)
+
+
+def test_column_connected_line_continues_past_one_column_pb_to_two_column_pb() -> None:
+    beams = [
+        _beam("L1", "C1", "J1", (0, 0, 0), (3000, 0, 0)),
+        _beam("L2", "J1", "J2", (3000, 0, 0), (8000, 0, 0)),
+        _beam("L3", "J2", "END", (8000, 0, 0), (10000, 0, 0)),
+        _beam("SEMI", "C2", "J1", (3000, -3000, 0), (3000, 0, 0)),
+        _beam("FULL", "C3", "C4", (8000, -3000, 0), (8000, 3000, 0)),
+    ]
+    result = analyze_beam_lines(beams, {"C1", "C2", "C3", "C4"})
+    (span,) = [span for span in result.spans if "L1" in span.source_objects]
+    assert span.beam_type == "PB" and span.source_objects == ("L1", "L2")
+    assert span.path_points[-1] == (8000, 0, 0)
+    assert any(span.beam_type == "PB" and span.source_objects == ("SEMI",) for span in result.spans)
+    assert any(span.beam_type == "SB" and span.source_objects == ("L3",) for span in result.spans)
 
 
 def test_primary_line_splits_at_columns_and_keeps_cantilever() -> None:

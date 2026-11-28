@@ -28,34 +28,34 @@ def _station(location: float, top: float, top_min: float | None = 0.0) -> Design
     )
 
 
-def test_drawing_upper_middle_top_uses_inclusive_parent_quarter_and_keeps_duplicates() -> None:
+def test_drawing_upper_middle_top_uses_inclusive_parent_middle_half_and_keeps_duplicates() -> None:
     design = BeamDesignResult(
         "part",
         (
             _station(49.0, 900.0),
             _station(50.0, 20.0, 60.0),
             _station(50.0, 25.0, 25.0),
-            _station(250.0, 40.0, 35.0),
-            _station(251.0, 800.0),
+            _station(450.0, 40.0, 35.0),
+            _station(451.0, 800.0),
         ),
     )
 
     controls = build_region_controls(
         design,
-        300.0,
+        500.0,
         80.0,
         detailing_policy_id=DRAWING_DETAILING_POLICY_ID,
         parent_length_mm=800.0,
-        segment_start_mm=250.0,
+        segment_start_mm=150.0,
     )
 
     assert controls is not None
     middle = controls["middle"]
-    assert middle["middle_top_window_start_parent_mm"] == 300.0
-    assert middle["middle_top_window_end_parent_mm"] == 500.0
+    assert middle["middle_top_window_start_parent_mm"] == 200.0
+    assert middle["middle_top_window_end_parent_mm"] == 600.0
     assert middle["middle_top_window_station_count"] == 3
     assert middle["top_total_mm2"] == 40.0
-    assert middle["top_total_station_mm"] == 250.0
+    assert middle["top_total_station_mm"] == 450.0
     assert middle["as_min_top_mm2"] == 60.0
     assert middle["top_demand_mm2"] == 60.0
     assert middle["top_demand_station_mm"] == 50.0
@@ -63,11 +63,11 @@ def test_drawing_upper_middle_top_uses_inclusive_parent_quarter_and_keeps_duplic
     assert middle["top_flex_mm2"] == 35.0
 
 
-def test_drawing_quarter_includes_duplicate_upper_boundary_with_floating_roundoff() -> None:
+def test_drawing_middle_window_includes_duplicate_upper_boundary_with_floating_roundoff() -> None:
     parent_length = 7802.563681252465
     segment_start = 1000.0
-    upper = parent_length * 5.0 / 8.0
-    local_location = 4876.602300782793 - segment_start
+    upper = parent_length * 0.75
+    local_location = upper + 2e-12 - segment_start
     design = BeamDesignResult(
         "part",
         (
@@ -87,14 +87,13 @@ def test_drawing_quarter_includes_duplicate_upper_boundary_with_floating_roundof
 
     assert controls is not None
     middle = controls["middle"]
-    assert upper == 4876.602300782791
-    assert segment_start + local_location == 4876.602300782793
+    assert segment_start + local_location > upper
     assert middle["middle_top_window_end_parent_mm"] == upper
     assert middle["middle_top_window_station_count"] == 2
     assert middle["top_total_mm2"] == 200.0
 
 
-def test_drawing_upper_middle_top_uses_segment_envelope_outside_parent_quarter() -> None:
+def test_drawing_upper_middle_top_uses_segment_envelope_outside_parent_middle_window() -> None:
     design = BeamDesignResult("part", (_station(0.0, 100.0), _station(100.0, 200.0)))
 
     controls = build_region_controls(
@@ -116,10 +115,10 @@ def test_drawing_upper_middle_top_uses_segment_envelope_outside_parent_quarter()
 
 
 def test_drawing_upper_middle_top_still_blocks_empty_intersection() -> None:
-    design = BeamDesignResult("part", (_station(0.0, 100.0), _station(400.0, 200.0)))
-    controls = build_region_controls(design, 400.0, 80.0,
+    design = BeamDesignResult("span", (_station(0.0, 100.0), _station(800.0, 200.0)))
+    controls = build_region_controls(design, 800.0, 80.0,
         detailing_policy_id=DRAWING_DETAILING_POLICY_ID,
-        parent_length_mm=800.0, segment_start_mm=200.0)
+        parent_length_mm=800.0)
     assert controls["middle"]["middle_top_window_station_count"] == 0
     assert controls["middle"]["top_total_mm2"] is None
     assert controls["middle"]["middle_top_demand_basis"] == "PARENT_CENTRAL_WINDOW"
@@ -239,12 +238,11 @@ def test_pb60_research_opt_in_preserves_available_fields_when_parent_middle_is_e
     assert middle["region_evidence"]["status"] == "UNKNOWN"
     assert middle["region_evidence"]["missing_reason"] == "NO_STATION_IN_PARENT_2H_REGION"
     assert middle["region_evidence"]["station_count"] == 0
-    assert middle["middle_top_window_station_count"] == 1
-    assert middle["middle_top_window_station_count"] == len(stations[6:])
-    assert middle["top_total_mm2"] == stations[6].top_total_area
-    assert middle["top_total_station_mm"] == stations[6].location
+    assert middle["middle_top_window_station_count"] == len(stations[3:])
+    assert middle["top_total_mm2"] == stations[3].top_total_area
+    assert middle["top_total_station_mm"] == stations[3].location
     assert middle["field_evidence"]["top_total_mm2"]["basis"] == "PARENT_CENTRAL_WINDOW"
-    assert middle["field_evidence"]["top_total_mm2"]["station_count"] == 1
+    assert middle["field_evidence"]["top_total_mm2"]["station_count"] == len(stations[3:])
     for field in ("bottom_total_mm2", "av_over_s", "al_mm2", "at_over_s"):
         assert middle[field] is None
         assert middle["field_evidence"][field]["status"] == "UNKNOWN"
